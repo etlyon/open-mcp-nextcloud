@@ -5,6 +5,7 @@ nothing (write keys, confirmations, the search lock) shared between two people's
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import tempfile
@@ -84,6 +85,7 @@ class HubTools(unittest.IsolatedAsyncioTestCase):
         first = json.loads(await tools.nextcloud_write(params))
         again = json.loads(await tools.nextcloud_write(params))
         self.assertTrue(first["written"])
+        self.assertEqual(first["sha256"], hashlib.sha256(b"v1").hexdigest())
         self.assertFalse(first["idempotent_replay"])
         self.assertTrue(again["idempotent_replay"])
         self.assertEqual(FAKE.puts, 1)                                     # written once
@@ -93,6 +95,24 @@ class HubTools(unittest.IsolatedAsyncioTestCase):
         binary = json.loads(await tools.nextcloud_write(tools.WriteInput(
             path="Projects/b.bin", content_base64=base64.b64encode(b"\x00\x01").decode())))
         self.assertEqual(binary["bytes"], 2)
+        self.assertEqual(binary["sha256"], hashlib.sha256(b"\x00\x01").hexdigest())
+
+    async def test_write_does_not_confirm_when_the_destination_read_back_differs(self):
+        params = tools.WriteInput(path="Projects/readback.txt", content="wanted", idempotency_key="readback-1")
+        original = tools._fetch_document
+
+        async def changed(path):
+            self.assertEqual(path, "Projects/readback.txt")
+            return b"different", "text/plain"
+
+        tools._fetch_document = changed
+        try:
+            answer = json.loads(await tools.nextcloud_write(params))
+        finally:
+            tools._fetch_document = original
+        self.assertEqual(answer["status"], "uncertain")
+        self.assertIsNone(answer["executed"])
+        self.assertEqual(FAKE.puts, 1)
 
     async def test_mkdir_move_delete(self):
         made = json.loads(await tools.nextcloud_mkdir(tools.PathWriteInput(path="New", idempotency_key="m-1")))

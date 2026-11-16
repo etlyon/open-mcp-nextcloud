@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import mimetypes
@@ -594,8 +595,13 @@ _MAYBE_DELIVERED = frozenset(
         "TransportError",
         "WriteError",
         "WriteTimeout",
+        "ReadbackMismatch",
     }
 )
+
+
+class ReadbackMismatch(RuntimeError):
+    """The PUT returned, but an exact destination-byte confirmation did not."""
 
 
 def classify_hub_result(result: str) -> str:
@@ -869,8 +875,16 @@ async def _nextcloud_write(params: WriteInput) -> str:
         if len(data) > MAX_DOWNLOAD_BYTES:
             return f"Error: Upload exceeds the {MAX_DOWNLOAD_BYTES:,}-byte safety limit."
         await _request("PUT", _url(clean_path), timeout=300.0, headers={"Content-Type": content_type}, content=data)
+        # D458: an automatic file-home delivery is confirmed only after the
+        # bytes at the destination have been read back.  Returning the digest
+        # also gives that service an immutable receipt without exposing the
+        # connection or its credential.
+        saved, _saved_type = await _fetch_document(clean_path)
+        if saved != data:
+            raise ReadbackMismatch("Nextcloud read-back did not match the written bytes.")
         LOGGER.info("write completed bytes=%d", len(data))
-        return _json({"written": True, "path": clean_path, "bytes": len(data), "content_type": content_type})
+        return _json({"written": True, "path": clean_path, "bytes": len(data),
+                      "sha256": hashlib.sha256(saved).hexdigest(), "content_type": content_type})
     except Exception as exc:
         return _handle_error(exc)
 
