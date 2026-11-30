@@ -1,0 +1,5 @@
+# Builds the image from this folder instead of taking the published one.
+services:
+  connector:
+    build:
+      context: .

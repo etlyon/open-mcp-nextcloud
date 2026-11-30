@@ -17,19 +17,75 @@ Your AI assistant finds, reads and files your Nextcloud documents, as you, with 
 | Files | search by name, list and read (up to 25 MB per file) | write, move, delete | open files you cannot open yourself |
 | Folders | list, create | move, delete | share, or change who has access |
 
-## Use ETLYON's hosted copy
+## Install it
 
-**Today it accepts only the Nextcloud servers of organizations ETLYON has added.** If yours is not one of them, it refuses your address: run your own copy (below).
+You need a server on the internet with port 443 open, and a domain name that points to it. The Nextcloud you connect must be reachable by https from the internet.
 
-1. In your assistant, add a connector with this address: `https://hub.apps.etlyon.ai/mcp`. Where to click in each assistant: [docs/assistants.md](docs/assistants.md).
+### With your AI agent
+
+Give this text to the coding agent on your server (Claude Code, Codex or any other). It installs the latest stable release, with https, and keeps it up to date.
+
+```text
+Install the open-mcp-nextcloud connector on this server and keep it up to date.
+
+Ask me only this:
+1. Which domain name points to this server? (for example nextcloud.example.org)
+2. Which Nextcloud servers may people connect? If I do not say, any.
+
+Then do this, as root, and stop and tell me if a step fails:
+- Check that Docker with its Compose plugin, git and curl are here. Install
+  what is missing, from the system's packages or Docker's own instructions.
+- Clone https://github.com/etlyon/open-mcp-nextcloud into /opt/open-mcp-nextcloud and
+  work in that folder.
+- Copy config.example.toml to connector.toml, readable by everyone. Set
+  public_url to https://<my domain>. If I gave
+  servers, put their names in allowed_servers.
+- If nothing listens on port 443, write a file .env with these two lines:
+  DOMAIN=<my domain>
+  COMPOSE_PROFILES=caddy
+  If Nginx or Caddy already listens there, add one site for my domain to it,
+  as docs/run-your-own.md shows, and leave its other sites as they are.
+- Run ./update.sh. It takes the latest stable release, starts it and checks it.
+- Run ./update.sh --weekly. Every week it looks for a newer stable release,
+  installs it and checks it; if the check fails, the version before comes back.
+- Check that https://<my domain>/healthz answers
+  {"status":"ok","app":"nextcloud"} and that a POST to https://<my domain>/mcp
+  without a sign-in answers 401.
+- Tell me the address to add in my assistant, https://<my domain>/mcp, and
+  everything you changed outside that folder.
+
+Do not:
+- ask for, show or store a password, token or key. None is needed here: each
+  person signs in later, in their own browser.
+- open any port other than 443.
+- change anything outside that folder, except Docker and the tools above if
+  they were missing, the one site, and the weekly check.
+```
+
+### By hand
+
+```sh
+git clone https://github.com/etlyon/open-mcp-nextcloud && cd open-mcp-nextcloud
+cp config.example.toml connector.toml     # set public_url, for example "https://nextcloud.example.org"
+printf 'DOMAIN=nextcloud.example.org\nCOMPOSE_PROFILES=caddy\n' > .env
+sudo ./update.sh                          # the latest stable release, started and checked
+sudo ./update.sh --weekly                 # a weekly check for a newer one
+curl https://nextcloud.example.org/healthz
+```
+
+The last line answers `{"status":"ok","app":"nextcloud"}`. Every setting, your own Nginx or Caddy, building from source and how updates work: [docs/run-your-own.md](docs/run-your-own.md).
+
+## Use it
+
+1. In your assistant, add a connector with this address: `https://nextcloud.example.org/mcp` (your own name). Where to click in Claude, ChatGPT and Le Chat: [docs/assistants.md](docs/assistants.md).
 2. A page opens. Type the address you open Nextcloud with, for example `cloud.example.com`.
-3. Click **Open Nextcloud**, then **Log in** and **Grant access** there. Come back: the page connects by itself. Not possible? Choose **Paste an app password instead**.
+3. Click **Open Nextcloud**, then **Log in** and **Grant access** there. Come back: the page connects by itself. Not possible? Choose **Paste an app password instead**. Then ask your assistant, for example, "Find the budget and tell me the total."
 
 To stop: remove the connector in your assistant. Then look in Nextcloud (Settings › Security): if the app password is still listed, delete it there.
 
-## Run your own
+## Rather not run it yourself?
 
-One Docker command behind your own https address: [docs/run-your-own.md](docs/run-your-own.md).
+ETLYON can set it up for you: write to contact@etlyon.com.
 
 ## Security
 
@@ -40,3 +96,5 @@ One Docker command behind your own https address: [docs/run-your-own.md](docs/ru
 ## Licence
 
 AGPL-3.0-or-later ([LICENSE](LICENSE)). Libraries: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Not affiliated with Nextcloud GmbH.
+
+The other ETLYON connectors: [open-mcp-ksuite](https://github.com/etlyon/open-mcp-ksuite), [open-mcp-odoo](https://github.com/etlyon/open-mcp-odoo).

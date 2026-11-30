@@ -10,3 +10,13 @@ config.toml
 .DS_Store
 
 *.egg-info/
+connector.toml
+compose.override.yaml
+.env
+.env.new
+.installed
+.update-lock
+.failed
+before-update/
+update.log
+notify

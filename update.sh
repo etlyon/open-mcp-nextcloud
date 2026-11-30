@@ -1,0 +1,186 @@
+#!/bin/sh
+# Installs the latest stable release, and later brings it up to date.
+#
+#   ./update.sh               take the latest stable release, start it, check it; if it fails, the version before comes back
+#   ./update.sh --weekly      do that every week (needs root: it adds one systemd timer)
+#   ./update.sh --no-weekly   stop doing that
+#
+# The image is taken by its digest, the one the release itself names, never by a tag that can move.
+# A message for the owner goes to update.log, and to the program ./notify if there is one.
+set -eu
+APP=nextcloud
+PORT=8120
+NAME=open-mcp-$APP
+cd "$(dirname "$0")"
+
+main() {
+  case "${1:-}" in
+    --weekly) weekly ;;
+    --no-weekly) no_weekly ;;
+    "") exec 9>.update-lock
+        flock -n 9 || { echo "Another update is running."; exit 1; }
+        update ;;
+    *) echo "unknown: $1"; exit 2 ;;
+  esac
+}
+
+say() {
+  echo "$1"
+  echo "$(date '+%Y-%m-%d %H:%M') $1" >>update.log
+}
+
+tell() {
+  say "$1"
+  if [ -x ./notify ]; then ./notify "$NAME: $1" || true; fi
+}
+
+git_() { git -c safe.directory="$PWD" "$@"; }
+
+set_env() {
+  touch .env
+  { grep -v "^$1=" .env || true; echo "$1=$2"; } >.env.new
+  mv .env.new .env
+}
+
+# healthz must answer, and /mcp without a sign-in must refuse.
+works() {
+  n=0
+  while [ $n -lt 45 ]; do
+    if [ "$(curl -s -m 5 "http://127.0.0.1:$PORT/healthz" || true)" = "{\"status\":\"ok\",\"app\":\"$APP\"}" ]; then
+      [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" || true)" = 401 ]
+      return
+    fi
+    n=$((n + 1))
+    sleep 2
+  done
+  return 1
+}
+
+start() { docker compose up -d --no-build --remove-orphans; }
+
+# Everything as it was before: the files, the image and the data.
+back() {
+  docker compose stop connector || true
+  git_ checkout -q "$(cat before-update/commit)"
+  cp -p before-update/env .env
+  docker compose create --no-build --force-recreate connector
+  empty_data
+  docker cp -a before-update/data/. "$(docker compose ps -aq connector):/data/"
+  start
+}
+
+# Only this connector's own volume, through its own image.
+empty_data() {
+  docker compose run --rm --no-deps -T --entrypoint sh connector -c 'find /data -mindepth 1 -delete'
+}
+
+update() {
+  [ -f connector.toml ] || { echo "First copy config.example.toml to connector.toml and set public_url."; exit 1; }
+  if [ -e before-update/running ]; then
+    say "The last update did not finish: going back first."
+    back
+    rm -rf before-update
+  fi
+  origin=$(git_ remote get-url origin)
+  origin=${origin%.git}
+  releases=$origin/releases
+  latest=$(curl -fsSL -m 60 -o /dev/null -w '%{url_effective}' "$releases/latest") || { tell "The latest release cannot be read."; exit 1; }
+  tag=${latest##*/}
+  echo "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || { tell "No stable release was found."; exit 1; }
+  now=$(cat .installed 2>/dev/null || echo none)
+  if [ "$now" = "$tag" ]; then say "$tag is the latest stable release; nothing to do."; return; fi
+  if [ "$now" != none ] && [ "$(printf '%s\n%s\n' "$now" "$tag" | sort -V | tail -1)" = "$now" ]; then
+    say "$now is newer than the latest stable release $tag; nothing to do."
+    return
+  fi
+  if [ "$(cat .failed 2>/dev/null || true)" = "$tag" ]; then
+    say "$tag failed its check before: waiting for the next release (to try it again: rm .failed)."
+    return
+  fi
+  image=$(curl -fsSL -m 60 "$releases/download/$tag/image.txt") || { tell "Release $tag names no image."; exit 1; }
+  repository=$(echo "$origin" | awk -F/ '{print tolower($(NF-1) "/" $NF)}')
+  case $origin in https://github.com/*) registry='ghcr\.io' ;; *) registry='[a-z0-9.:-]+' ;; esac
+  if [ "$(echo "$image" | wc -l)" -ne 1 ] || ! echo "$image" | grep -Eqx "$registry/$repository@sha256:[0-9a-f]{64}"; then
+    tell "Release $tag names an image that is not its own. Nothing was changed."
+    exit 1
+  fi
+  git_ fetch -q --tags origin || { tell "The files of $tag cannot be fetched. Nothing was changed."; exit 1; }
+  docker pull -q "$image" >/dev/null || { tell "The image of $tag cannot be fetched. Nothing was changed."; exit 1; }
+
+  if [ "$now" = none ]; then
+    git_ checkout -q "$tag" || { tell "The files of $tag cannot be put in place."; exit 1; }
+    set_env IMAGE "$image"
+    if start && works; then
+      echo "$tag" >.installed
+      say "Installed $tag."
+      return
+    fi
+    docker compose stop || true
+    tell "$tag was installed but does not answer. It is stopped. See: docker compose logs"
+    exit 1
+  fi
+
+  rm -rf before-update
+  mkdir -m 700 before-update
+  git_ rev-parse HEAD >before-update/commit
+  cp -p .env before-update/env
+  docker compose stop connector
+  if ! docker cp -a "$(docker compose ps -aq connector):/data" before-update/data; then
+    start || true
+    tell "The data could not be copied aside before $tag. $now goes on."
+    exit 1
+  fi
+  touch before-update/running
+  if git_ checkout -q "$tag" && set_env IMAGE "$image" && start && works; then
+    echo "$tag" >.installed
+    rm -rf before-update .failed
+    say "Updated from $now to $tag."
+    return
+  fi
+  echo "$tag" >.failed
+  if back && works; then
+    rm -rf before-update
+    tell "The update to $tag failed its check. $now is back and answers."
+  else
+    tell "The update to $tag failed, and $now does not answer either. Look at: docker compose logs"
+  fi
+  exit 1
+}
+
+weekly() {
+  cat >"/etc/systemd/system/$NAME-update.service" <<EOF
+[Unit]
+Description=Bring $NAME to the latest stable release
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart="$PWD/update.sh"
+EOF
+  cat >"/etc/systemd/system/$NAME-update.timer" <<EOF
+[Unit]
+Description=Weekly check of $NAME
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=12h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 644 "/etc/systemd/system/$NAME-update.service" "/etc/systemd/system/$NAME-update.timer"
+  systemctl daemon-reload
+  systemctl enable -q --now "$NAME-update.timer"
+  say "It will look for a newer stable release every week."
+}
+
+no_weekly() {
+  systemctl disable -q --now "$NAME-update.timer" 2>/dev/null || true
+  rm -f "/etc/systemd/system/$NAME-update.service" "/etc/systemd/system/$NAME-update.timer"
+  systemctl daemon-reload
+  say "The weekly check is off."
+}
+
+main "$@"
+exit 0

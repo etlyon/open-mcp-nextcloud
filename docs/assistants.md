@@ -1,6 +1,6 @@
 # Add the connector to your assistant
 
-Use the connector's full address, with `/mcp` at the end: the hosted copy's, named in the [README](../README.md), or your own, for example `https://nextcloud.example.org/mcp`. No key or header goes in the assistant: the connector opens its own sign-in page.
+Use the connector's full address, with `/mcp` at the end, for example `https://nextcloud.example.org/mcp`. No key or header goes in the assistant: the connector opens its own sign-in page.
 
 The menus below follow each maker's public instructions of 18 November 2026. They can move.
 

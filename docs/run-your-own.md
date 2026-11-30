@@ -1,6 +1,6 @@
 # Run your own
 
-You need a machine with Docker, and a public https address that points to it (a reverse proxy with a certificate). The Nextcloud servers people connect must be reachable by public https too, at the root of their address (not under a path such as `/nextcloud`).
+The short way is in the [README](../README.md). This page is the reference. The Nextcloud servers people connect must be reachable by public https too, at the root of their address (not under a path such as `/nextcloud`).
 
 ## 1. Settings
 
@@ -17,13 +17,52 @@ Copy `config.example.toml` to `connector.toml` and set your own values. Nothing 
 
 ## 2. Start
 
-```sh
-docker compose up -d --build
+`./update.sh` takes the latest stable release, starts it and checks it. The connector listens on `127.0.0.1:8120` only, keeps its data in a named volume, and runs read-only, without extra rights.
+
+### https with the Caddy that comes with it
+
+Write `.env` with `DOMAIN=nextcloud.example.org` and `COMPOSE_PROFILES=caddy`. It opens port 443, and gets and renews its certificate by itself.
+
+### Your own Caddy
+
+One site in `/etc/caddy/Caddyfile`, then `systemctl reload caddy`:
+
+```
+nextcloud.example.org {
+    reverse_proxy 127.0.0.1:8120
+}
 ```
 
-It listens on `127.0.0.1:8120` only, keeps its data in a named volume, and runs read-only, without extra rights. Put your reverse proxy with https in front of it. The connector trusts `X-Forwarded-For` and `X-Forwarded-Proto` only from the proxy you name with `--forwarded-allow-ips`: name that one exactly.
+### Your own Nginx
 
-Check that it answers: `curl https://nextcloud.example.org/healthz`
+One site, then `nginx -t`, `systemctl reload nginx` and `certbot --nginx --redirect -d nextcloud.example.org`, which adds the certificate and renews it (certbot's check needs port 80 as well):
+
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name nextcloud.example.org;
+    client_max_body_size 40m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8120;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 330s;
+    }
+}
+```
+
+Either way the proxy runs on the same machine. `compose.yaml` gives the connector a network of its own (`172.31.120.0/24`) and makes it trust forwarded addresses only from the proxy, so that it counts each visitor separately. If that network is taken, put another one in `.env`: `SUBNET=172.31.200`.
+
+### From source
+
+```sh
+docker compose -f compose.yaml -f compose.build.yaml up -d --build
+```
+
+without an `IMAGE` line in `.env`. The weekly check does not apply then: you update by pulling the source and building again.
 
 ## 3. Connect
 
@@ -32,6 +71,19 @@ Add `https://nextcloud.example.org/mcp` in your assistant: [assistants.md](assis
 The other way: **Paste an app password instead**. In Nextcloud, *Your picture › Settings › Security › Create new app password* (an administrator's menu says *Personal settings*), then paste the user name and the app password.
 
 Two Nextcloud servers in one assistant: add one address per server, with the server in it, for example `https://nextcloud.example.org/cloud.example.com/mcp`.
+
+## 4. Updates
+
+`./update.sh` by hand, or every week with `./update.sh --weekly` (a systemd timer, `open-mcp-nextcloud-update.timer`; `--no-weekly` takes it away). Each time:
+
+1. It asks for the latest stable release of the place you cloned from. Pre-releases and older versions are never taken.
+2. It takes the image that release names by its digest, so a tag that moves later changes nothing. An image that is not this connector's own is refused.
+3. It stops the connector, copies its data aside, starts the new version and checks it: `/healthz` answers, and `/mcp` without a sign-in is refused.
+4. If the check fails, the files, the image and the data of the version before come back, and that release is not tried again.
+
+What happened is in `update.log`. If there is a program `./notify`, it is called with a failure as its argument: put there what tells you (a mail, a chat message).
+
+An update runs the code its publisher released. Whoever can publish a release can change what runs on your server: if you want to read it first, leave the weekly check off.
 
 ## Good to know
 

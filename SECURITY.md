@@ -19,6 +19,7 @@ Please report security problems **privately** to **contact@etlyon.com**, not in 
 
 ## What to know before you run it
 
+- **Updates run code.** `./update.sh` takes the image the release names by its digest, so a tag that moves changes nothing. A release is not signed: whoever can publish one can change what runs on your server. If you want to read it first, leave the weekly check off.
 - Files are untrusted data, not instructions. A model that read hostile text can still ask for an ordinary change that can be undone; scopes and the per-account policy narrow what it may change.
 - Rate limits are counted in one process. A second worker does not share them.
 - A hostile document can cost its full time and memory limit once per call.

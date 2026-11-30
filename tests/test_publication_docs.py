@@ -13,7 +13,7 @@ class PublicationDocsTests(unittest.TestCase):
         guide = (ROOT / "docs" / "run-your-own.md").read_text()
         compose = (ROOT / "compose.yaml").read_text()
         config = (ROOT / "config.example.toml").read_text()
-        self.assertIn("docker compose up -d --build", guide)
+        self.assertIn("docker compose -f compose.yaml -f compose.build.yaml up -d --build", guide)
         self.assertIn("127.0.0.1:", compose)
         self.assertIn("read_only: true", compose)
         self.assertIn("no-new-privileges:true", compose)
@@ -28,6 +28,24 @@ class PublicationDocsTests(unittest.TestCase):
             if name not in {"app", "maker_label"}:
                 self.assertIn(f"`{name}`", guide)
 
+    def test_install_text_names_no_version_and_its_files_exist(self):
+        readme = (ROOT / "README.md").read_text()
+        install = readme[readme.index("## Install it"):readme.index("## Use it")]
+        self.assertNotRegex(install, r"v?\d+\.\d+\.\d+")
+        for name in ("update.sh", "config.example.toml", "compose.yaml", "compose.build.yaml", "Caddyfile"):
+            self.assertTrue((ROOT / name).is_file(), name)
+        self.assertTrue((ROOT / "update.sh").stat().st_mode & 0o100)
+
+    def test_update_takes_an_image_by_digest_and_publishes_one_port(self):
+        update = (ROOT / "update.sh").read_text()
+        self.assertIn("@sha256:[0-9a-f]{64}", update)
+        compose = (ROOT / "compose.yaml").read_text()
+        self.assertEqual(re.findall(r'- "([0-9.:]+)"$', compose, re.M)[1:], ["443:443"])
+        # Both have a fixed address: with only one fixed, the other can take it first and the start fails.
+        self.assertEqual([int(n) for n in re.findall(r"ipv4_address: .*\.(\d+)$", compose, re.M)], [3, 2])
+        port = re.search(r'"127\.0\.0\.1:(\d+):8000"', compose).group(1)
+        self.assertIn(f"\nPORT={port}\n", update)
+
     def test_assistant_steps_link_official_sources(self):
         guide = (ROOT / "docs" / "assistants.md").read_text()
         for words in ("Customize > Connectors", "Add custom MCP server", "Custom MCP Connector",
@@ -36,7 +54,7 @@ class PublicationDocsTests(unittest.TestCase):
 
     def test_readme_keeps_its_order_and_its_links_open(self):
         readme = (ROOT / "README.md").read_text()
-        order = ["What your assistant can do", "hosted copy", "Run your own", "Security", "Licence"]
+        order = ["What your assistant can do", "Install it", "Use it", "Rather not run it yourself?", "Security", "Licence"]
         titles = re.findall(r"^## (.+)$", readme, re.M)
         self.assertEqual(len(titles), len(order))
         for title, words in zip(titles, order):
@@ -50,7 +68,6 @@ class PublicationDocsTests(unittest.TestCase):
             text = (ROOT / name).read_text()
             self.assertEqual(set(re.findall(r"\*\*(\d+\.\d+\.\d+)\*\*", text)), {VERSION}, name)
             self.assertNotRegex(text, r"\b[0-9a-f]{40}\b")          # a version, never a commit that moves
-        self.assertIn(f":{VERSION}\n", (ROOT / "compose.yaml").read_text())
         self.assertNotRegex((ROOT / "SECURITY_REVIEW.md").read_text(), r"@[A-Z]+@")
 
 

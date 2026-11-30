@@ -1,0 +1,12 @@
+{
+	auto_https disable_redirects
+}
+
+{$DOMAIN} {
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+	reverse_proxy connector:8000
+}

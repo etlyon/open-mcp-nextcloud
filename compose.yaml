@@ -2,9 +2,8 @@ name: open-mcp-nextcloud
 
 services:
   connector:
-    build:
-      context: .
-    image: open-mcp-nextcloud:0.2.0
+    image: ${IMAGE:-open-mcp-nextcloud:local}
+    command: ["--config", "/config/connector.toml", "--forwarded-allow-ips", "${SUBNET:-172.31.120}.1,${SUBNET:-172.31.120}.2"]
     restart: unless-stopped
     ports:
       - "127.0.0.1:8120:8000"
@@ -14,6 +13,9 @@ services:
         target: /config/connector.toml
         read_only: true
       - connector-data:/data
+    networks:
+      default:
+        ipv4_address: ${SUBNET:-172.31.120}.3
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777,nosuid,nodev,noexec
@@ -22,5 +24,36 @@ services:
     cap_drop:
       - ALL
 
+  # https on port 443, with a certificate it gets and renews by itself. Off unless .env says COMPOSE_PROFILES=caddy.
+  caddy:
+    profiles: ["caddy"]
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    environment:
+      - DOMAIN
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    networks:
+      default:
+        ipv4_address: ${SUBNET:-172.31.120}.2
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+
+# A fixed network, so that the connector trusts exactly this proxy and counts each visitor separately.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${SUBNET:-172.31.120}.0/24
+          gateway: ${SUBNET:-172.31.120}.1
+
 volumes:
   connector-data:
+  caddy-data:
