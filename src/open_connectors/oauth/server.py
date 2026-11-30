@@ -2,7 +2,7 @@
 
 One process serves one app on one host. Addresses:
 
-* ``/mcp``                    the connector; the person types their server (step B)
+* ``/mcp``                    the connector; the person types their server on the page
 * ``/<server-host>/mcp``      the connector for one named server (not for an app with no
                               server to pick, adapter ``NO_ADDRESS``: there only ``/mcp``)
 * ``/.well-known/...``        discovery (RFC 8414, RFC 9728)
@@ -41,7 +41,7 @@ from open_connectors.store import Connection, Store, StoreError, digest
 LOG = logging.getLogger("open_connectors.oauth")
 CURRENT: contextvars.ContextVar[Connection | None] = contextvars.ContextVar("open_connectors_connection", default=None)
 MAX_KEY_ATTEMPTS = 5
-# An app whose step C is a login flow in the app itself (adapter ``LOGIN_FLOW``): the waiting page
+# A sign-in that happens in the app itself (adapter ``LOGIN_FLOW``): the waiting page
 # refreshes itself; each refresh asks the app at most once per POLL_SECONDS per sign-in. The sign-ins
 # waiting on one server share POLL_PER_HOST asks a minute FAIRLY: each one asks every
 # max(POLL_SECONDS, 60 * waiting / POLL_PER_HOST) seconds, so many sign-ins slow every one of them down
@@ -132,7 +132,7 @@ class AuthServer:
         """``app`` is the app adapter: ``.NAME``, ``.check_address``, ``.identify``, ``.open_url``, ``.remote_user``, ``.display``.
 
         Optional: ``LOGIN_FLOW`` with ``.start_login``, ``.poll_login``, ``.login_url`` and ``LOGIN_FLOW_SECONDS``
-        (step C happens in the app itself, a pasted key is the fallback); ``EXTRA_FIELD`` (the name of the
+        (the sign-in happens in the app itself, a pasted secret is the fallback); ``EXTRA_FIELD`` (the name of the
         key step's second box, default ``database``); ``async on_disconnect(server_url, secret, *, denied_hosts)``
         (called when a connection is revoked or its code exchange is refused, and when a sign-in is cancelled,
         changed or finished by a paste after the app granted a secret: always on the server that granted it);
@@ -373,19 +373,13 @@ class AuthServer:
         form_target = None
         if flow["step"] == "server":
             body = pages.server_page(**common, value=value or "", error=err)
-        elif flow["step"] == "key" and self._no_address():
-            body = pages.token_page(**common, open_url=self.app.open_url(flow["server_url"]), error=err)
-        elif flow["step"] == "key" and self._login_flow() and flow.get("paste"):
+        elif flow["step"] == "key" and flow.get("paste"):
             body = pages.paste_page(**common, host=flow["server_host"], open_url=self.app.open_url(flow["server_url"]),
                                     user=flow.get("user", ""), error=err, can_change=not flow.get("fixed_host"))
-        elif flow["step"] == "key" and self._login_flow():
+        elif flow["step"] == "key":
             login = flow.get("login") or {}
             body = pages.grant_page(**common, host=flow["server_host"], can_change=not flow.get("fixed_host"),
                                     login_url=self.app.login_url(flow["server_url"], login.get("flow_token", "")))
-        elif flow["step"] == "key":
-            body = pages.key_page(**common, host=flow["server_host"], open_url=self.app.open_url(flow["server_url"]),
-                                  online_hint=bool(flow.get("online_hint")), ask_database=bool(flow.get("ask_database")),
-                                  database=flow.get("database", ""), error=err, can_change=not flow.get("fixed_host"))
         else:
             ident = flow["identity"]
             who = ident.get("label") or ident.get("name") or "?"
@@ -430,7 +424,7 @@ class AuthServer:
         return self._render(request, flow_id, flow)
 
     async def _grant_step(self, request: Request, flow_id: str, flow: dict[str, Any], cookie_key: str) -> Response:
-        """Step C in the app itself: start its login flow once, then look for the grant on each refresh."""
+        """The sign-in in the app itself: start its login flow once, then look for the grant on each refresh."""
         host = flow["server_host"]
         login = flow.get("login")
         now = time.time()
@@ -622,7 +616,7 @@ class AuthServer:
 
     def _identified(self, request: Request, flow_id: str, flow: dict[str, Any], cookie_key: str, key: str,
                     identity: Any) -> Response:
-        """Step C succeeded: hold the secret for this browser, then "Allow?" (unknown assistant) or connect."""
+        """The person is known: hold the secret for this browser, then "Allow?" (unknown assistant) or connect."""
         self.store.put_flow_secret(flow_id, cookie_key, self.app.secret(key, identity))
         shown = self.app.display(identity)
         flow.update(identity=shown, remote_user=self.app.remote_user(identity), error_detail="")

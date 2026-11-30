@@ -4,13 +4,13 @@ Tables:
 
 * ``clients``      assistants that registered (DCR) or were seen by their
                    metadata document (CIMD);
-* ``flows``        a sign-in in progress (steps B, C and "Allow?"), 20 minutes;
+* ``flows``        a sign-in in progress (the pages up to "Allow?"), 20 minutes;
 * ``connections``  one per (app, server, person on that server);
 * ``codes``        one-time authorization codes, 60 seconds;
 * ``tokens``       access and refresh tokens, stored only as SHA-256 hashes.
 
-**No master key.** Each connection's secret (an Odoo key, an app password, a
-token) is encrypted with its own random key ``K``. ``K`` itself is stored only
+**No master key.** Each connection's secret (the Nextcloud
+app password) is encrypted with its own random key ``K``. ``K`` itself is stored only
 *wrapped* (encrypted) by keys derived from that connection's live code or
 tokens, which the database keeps only as hashes; during sign-in it is wrapped
 by a key that lives only in the person's browser cookie. So a copy of the
@@ -236,7 +236,7 @@ class Store:
             db.execute("UPDATE flows SET data=? WHERE flow_id=?", (json.dumps(data), flow_id))
 
     def put_flow_secret(self, flow_id: str, cookie_key: str, secret: dict[str, Any]) -> None:
-        """Hold a pasted secret between step C and "Allow?", openable only with the browser's cookie key."""
+        """Hold a pasted secret between the sign-in step and "Allow?", openable only with the browser's cookie key."""
         data_key = Fernet.generate_key()
         sealed = json.dumps({"k": _wrap(cookie_key, data_key).decode("ascii"),
                              "s": _seal(data_key, {"flow": flow_id}, secret).decode("ascii")})

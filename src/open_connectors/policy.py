@@ -1,6 +1,6 @@
-"""Per-account tool policy (Phase 2): allowed, ask or denied, per tool.
+"""Per-account tool policy: allowed, ask or denied, per tool.
 
-Visibility first, as in Phase 1: until an account has a stored credential for
+Visibility first: until an account has a stored credential for
 this app it sees only the app's connect tool; once it has one, the connect tool
 is gone. Then ``ACCOUNTS_DIR/<account>/policy.yaml`` decides each remaining
 tool. The file holds up to three lists of tool names, ``deny``, ``ask`` and
@@ -11,7 +11,7 @@ tool. The file holds up to three lists of tool names, ``deny``, ``ask`` and
 3. named in ``allow``       -> allowed;
 4. the app's connect tool   -> allowed;
 5. ``read_only_hint`` true  -> allowed (``readOnlyHint`` on the wire);
-6. ``destructive_hint`` false -> allowed (undoable writes: create/update/file; D254);
+6. ``destructive_hint`` false -> allowed (undoable writes: create/update/file);
 7. ``destructive_hint`` true  -> ask (delete, send, share);
 8. anything else            -> ask.
 
@@ -106,7 +106,7 @@ def _confirmation_arguments(tool: Any, arguments: dict[str, Any]) -> dict[str, A
         if not isinstance(properties, dict):
             return
         for name, child in properties.items():
-            if name == "idempotency_key" and isinstance(child, dict) and child.get("x-ebot-bookkeeping") == "idempotency":
+            if name == "idempotency_key" and isinstance(child, dict) and child.get("x-bookkeeping") == "idempotency":
                 value.pop(name, None)
             elif name in value:
                 walk(child, value[name], depth + 1)
@@ -158,7 +158,7 @@ class Policy:
             return ALLOWED
         if getattr(annotations, "read_only_hint", None) is True:
             return ALLOWED
-        # D254: when the person asked, undoable writes run; money/delete/outside-send stay ask.
+        # When the person asked, undoable writes run; money/delete/outside-send stay ask.
         if getattr(annotations, "destructive_hint", None) is False:
             return ALLOWED  # DEFAULT-ALLOW-WRITE
         return ASK  # DEFAULT-ASK
@@ -252,12 +252,11 @@ class AccountToolPolicy(Middleware):
         self.connect_tool = connect_tool
         self.preview_tools = preview_tools
         self.mandatory_ask_tools = mandatory_ask_tools
-        # Optional: what an ask shows the person, per tool, from the call's arguments (kSuite: who gets
-        # the mail and what it says). None, or a summary of None, keeps the generic question.
+        # Optional: what an ask shows the person, per tool, from the call's arguments (e.g. what
+        # leaves and to whom). None, or a summary of None, keeps the generic question.
         self.summary = summary
-        # Optional: annotations by tool name, for an app whose tools declare none
-        # (the kSuite door proxies vendor servers). A name it does not know keeps
-        # the tool's own annotations.
+        # Optional: annotations by tool name, for tools that declare none. A name it
+        # does not know keeps the tool's own annotations.
         self.annotations = annotations
 
     def _annotations(self, tool: Any) -> Any:

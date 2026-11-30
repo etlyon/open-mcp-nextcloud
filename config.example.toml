@@ -1,10 +1,10 @@
-# open-mcp-nextcloud — one process, one public host. Nothing here is secret.
-public_url = "https://hub.example.org"
+# Nothing here is secret. People grant access on their own Nextcloud.
+public_url = "https://nextcloud.example.org"
 app = "nextcloud"
 state_dir = "/data"
 source_url = "https://github.com/etlyon/open-mcp-nextcloud"
 maker_label = "open source"
 other_assistants = true
-# Only these Nextcloud hosts may connect (exact). Empty = any public server.
+# The only Nextcloud servers people may connect (exact). Empty = any public Nextcloud.
 allowed_servers = []
 denied_hosts = []

@@ -1,4 +1,4 @@
-"""The Hub (Nextcloud) tools on a fake WebDAV: list, search, read with extraction, writes with
+"""The Nextcloud tools on a fake WebDAV: list, search, read with extraction, writes with
 idempotency; always the calling connection's own server and credentials, never a local file, and
 nothing (write keys, confirmations, the search lock) shared between two people's connections."""
 
@@ -32,7 +32,7 @@ def docx_bytes(text: str) -> bytes:
     return out.getvalue()
 
 
-class HubTools(unittest.IsolatedAsyncioTestCase):
+class NextcloudTools(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
@@ -49,7 +49,7 @@ class HubTools(unittest.IsolatedAsyncioTestCase):
         FAKE.files["Projects/notes.txt"] = (b"hello  world\r\n\r\n\r\nbye", "text/plain")
         self.saved = tools.TRANSPORT
         tools.TRANSPORT = FAKE.transport
-        conn = Connection(conn_id="c-hub-1", app="nextcloud", server=f"https://{HOST}", remote_user="alice",
+        conn = Connection(conn_id="c-nextcloud-1", app="nextcloud", server=f"https://{HOST}", remote_user="alice",
                           client_id="t", resource="r", display={}, secret={"login_name": LOGIN_NAME, "app_password": PASTED},
                           scope="read write send")
         self.token = CURRENT.set(conn)
@@ -262,14 +262,14 @@ class HubTools(unittest.IsolatedAsyncioTestCase):
         FAKE.passwords.clear()
         result = await tools.nextcloud_list(tools.ListInput())
         self.assertTrue(result.startswith("Error 401"))
-        self.assertIn("connect the Hub again", result)
+        self.assertIn("connect Nextcloud again", result)
         status = json.loads(await tools.nextcloud_connection_status())
         self.assertFalse(status["connected"])
 
     async def test_no_connection_no_call(self):
         CURRENT.reset(self.token)
         self.token = CURRENT.set(None)
-        self.assertIn("HubCredentialError", await tools.nextcloud_list(tools.ListInput()))
+        self.assertIn("NextcloudCredentialError", await tools.nextcloud_list(tools.ListInput()))
         self.assertEqual(FAKE.requests, [])
 
 

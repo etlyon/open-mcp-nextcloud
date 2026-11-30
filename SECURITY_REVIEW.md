@@ -1,46 +1,30 @@
 # Security review
 
-This page records the security evidence for the application source in commit
-`47b479e800488bc166b29bb974b9800478d87783`, reviewed on 14 November 2026.
-It is evidence, not a certification of every operator deployment.
+This page is about version **0.2.0**, the version published here (tag `v0.2.0`). It is evidence, not a certification of every installation.
 
 ## Result
 
-Two independent source reviews and a final independent low-risk recheck found
-no open critical, high or medium issue in the reviewed source. The final
-low-risk change adds the same pre-authentication rate limit to revocation as to
-token exchange.
+Independent source reviews found no open critical, high or medium issue in version 0.2.0.
 
-Automated evidence on that exact source:
+Automated checks on this version:
 
-- Offline suite: **67/67 passed**; thirteen configured live-service tests skipped.
-- `pip-audit` against the exact hash-locked dependencies: **No known vulnerabilities**.
-- Semgrep Python and secrets rules: **0 findings**.
-- gitleaks across the complete three-commit history: **0 leaks**.
-- The dependency lock contains hashes; the container installs with
-  `--require-hashes --no-deps` and runs as uid 10001.
+- Tests: **60 of 73 passed**; thirteen tests that need a real Nextcloud were skipped.
+- `pip-audit` on the exact, hash-locked libraries: **no known vulnerabilities**.
+- Semgrep, Python and secrets rules: **0 findings**.
+- gitleaks on the complete history: **0 leaks**.
+- Every library is locked by hash; the container installs with `--require-hashes --no-deps` and runs as uid 10001.
 
-## Boundaries checked
+## What was looked at
 
-- OAuth 2.1 authorization, dynamic client metadata and redirect addresses are
-  validated; Nextcloud app passwords are never passed through to an assistant.
-- A person can connect only to a public HTTPS Nextcloud host that passes the
-  SSRF checks and the optional exact-host allow-list.
-- Read/write scopes, per-account policy, request bounds, timeouts and rate
-  limits are enforced by the connector, not by assistant instructions.
-- App passwords are encrypted at rest with a connection key wrapped by the
-  person's live authorization. Logs and error pages do not contain passwords.
-- PDF, office and OpenDocument extraction runs in a bounded child process with
-  input, expansion, output, CPU, memory and time limits.
-- Overwrite, move and delete operations keep their explicit confirmation and
-  idempotency boundaries.
+- The sign-in (OAuth 2.1), the assistants' identities and redirect addresses; Nextcloud app passwords are never passed on to an assistant.
+- A person can connect only a public https Nextcloud server that passes the address checks and the operator's list, if there is one.
+- Read and write rights, the per-account policy, sizes, timeouts and rate limits are enforced by the connector, not by instructions to the assistant.
+- App passwords are encrypted at rest with a key that only the live sign-in opens. Logs and error pages contain no password.
+- PDF, office and OpenDocument text is extracted in a child process with limits on input, expansion, output, CPU, memory and time.
+- Writing, moving and deleting keep their confirmation and their protection against running twice; a write is confirmed by reading the bytes back.
 
-## What operators still own
+## What remains with whoever runs it
 
-Terminate TLS at a maintained reverse proxy; expose only the public HTTPS
-address; keep the container and host patched; back up and protect the state
-volume; set `allowed_servers` when the service is for a fixed set of Nextcloud
-hosts; and inspect updates before rebuilding. The review did not certify a
-particular proxy, firewall, host or assistant subscription.
+End https at a maintained reverse proxy; expose only the public https address; keep the container and the host up to date; protect and back up the data volume; set `allowed_servers` when the service is for a fixed set of Nextcloud servers; read the changes before you update. No particular proxy, firewall, host or assistant subscription was reviewed.
 
-Report a suspected problem privately as described in [SECURITY.md](SECURITY.md).
+Report a suspected problem privately, as [SECURITY.md](SECURITY.md) says.

@@ -1,4 +1,4 @@
-"""Hub (Nextcloud) end to end in one process: address → Grant access (Login Flow v2) or a pasted
+"""Nextcloud end to end in one process: address → Grant access (Login Flow v2) or a pasted
 app password → connected → tools → revoke deletes the app password.
 
 The person's Nextcloud is the in-process fake in tests/fake_nextcloud.py (no network).
@@ -23,7 +23,7 @@ from starlette.testclient import TestClient
 
 from tests.fake_nextcloud import FLOW_TOKEN, HOST, LOGIN_NAME, OTHER_HOST, POLL_TOKEN, FakeNextcloud
 
-PUBLIC = "https://hub.connector.test"
+PUBLIC = "https://nextcloud.connector.test"
 CLAUDE_CB = "https://claude.ai/api/mcp/auth_callback"
 PASTED = "pasted-" + "p" * 40
 FAKE = FakeNextcloud()
@@ -48,7 +48,7 @@ def visible(page: str) -> str:
     return " ".join(re.sub(r"<style>.*?</style>|<[^>]+>", " ", page, flags=re.S).split())
 
 
-class HubFlow(unittest.TestCase):
+class NextcloudFlow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
@@ -101,7 +101,7 @@ class HubFlow(unittest.TestCase):
         verifier, path = self.start(client_id)
         page = self.client.get(path)
         self.assertIn('placeholder="cloud.example.com"', page.text)
-        self.assertIn("Hub web address", page.text)
+        self.assertIn("Nextcloud web address", page.text)
         r = self.client.post(path + "/server", data={"csrf": csrf_of(page.text), "address": address})
         self.assertEqual(r.status_code, 303, r.text)
         return verifier, path, csrf_of(page.text)
@@ -126,7 +126,7 @@ class HubFlow(unittest.TestCase):
         waiting = self.client.get(path)
         self.assertEqual(waiting.status_code, 200, waiting.text)
         text = visible(waiting.text)
-        self.assertIn("Connect Hub to Claude", text)
+        self.assertIn("Connect Nextcloud to Claude", text)
         self.assertIn(f"Connecting to {HOST}", text)
         self.assertIn("Click Log in, then Grant access", text)
         self.assertIn("Come back here", text)
@@ -156,9 +156,9 @@ class HubFlow(unittest.TestCase):
         done = self.client.get(path)
         self.assertEqual(done.status_code, 200, done.text)
         self.assertIn('class="ok"', done.text)
-        self.assertIn("Hub is connected to Claude.", done.text)
+        self.assertIn("Nextcloud is connected to Claude.", done.text)
         self.assertIn("Signed in as Alice Example (alice@example.org)", done.text)
-        self.assertIn("Delete the app password in Hub", done.text)
+        self.assertIn("Delete the app password in Nextcloud", done.text)
         self.assertEqual(FAKE.other_hosts(), set())                 # the answer's 'server' was ignored
         tok = self.tokens(client_id, done.text, verifier)
         # The tools work as that person, on that server.
@@ -214,7 +214,7 @@ class HubFlow(unittest.TestCase):
         failed = self.client.get(path)
         self.assertEqual(failed.status_code, 400)
         self.assertIn('class="fail"', failed.text)
-        self.assertIn("Hub didn’t connect. Nothing was changed.".replace("’", "&#x27;"), failed.text.replace("’", "&#x27;"))
+        self.assertIn("Nextcloud didn’t connect. Nothing was changed.".replace("’", "&#x27;"), failed.text.replace("’", "&#x27;"))
         self.assertIn("Access was not granted in time. Try again.", failed.text)
         self.assertIn(f'href="{path}"', failed.text)                 # Try again …
         self.client.get(path)                                        # … starts a new login flow
@@ -240,7 +240,7 @@ class HubFlow(unittest.TestCase):
                 _, path, _ = self.to_key_step(client_id)
                 r = self.client.get(path)
                 self.assertEqual(r.status_code, 400)
-                self.assertIn("Hub did not start the sign-in.", r.text)
+                self.assertIn("Nextcloud did not start the sign-in.", r.text)
                 self.assertNotIn("evil.example", r.text)
                 self.assertEqual(FAKE.other_hosts(), set())
 
@@ -329,7 +329,7 @@ class HubFlow(unittest.TestCase):
                 self.assertEqual(FAKE.deleted, [granted])
                 self.assertNotIn(granted, FAKE.passwords)
                 if action == "change":
-                    self.assertIn("Hub web address", self.client.get(path).text)
+                    self.assertIn("Nextcloud web address", self.client.get(path).text)
 
     def test_paste_after_grant_access_deletes_only_the_granted_one(self):
         # Grant access was clicked in Nextcloud, but the person pasted an app password instead.
@@ -468,7 +468,7 @@ class HubFlow(unittest.TestCase):
         bad = self.client.post(path + "/key", data={"csrf": csrf, "user": LOGIN_NAME, "key": "wrong-" + "w" * 40})
         self.assertEqual(bad.status_code, 400)
         self.assertIn('class="fail"', bad.text)
-        self.assertIn("Hub refused this user name and app password.", bad.text)
+        self.assertIn("Nextcloud refused this user name and app password.", bad.text)
         self.assertIn(f'href="{path}"', bad.text)
         again = self.client.get(path).text                            # Try again = the paste step, name kept
         self.assertIn(f'value="{LOGIN_NAME}"', again)
@@ -481,8 +481,8 @@ class HubFlow(unittest.TestCase):
 
     # ------------------------------------------------------------------ the address step
     def test_address_check_refusals(self):
-        cases = [("maintenance", "This Hub is being updated."), ("old", "This Hub is version 27.1.0. It needs version 28 or newer."),
-                 ("not_nextcloud", "This address is not a Hub.")]
+        cases = [("maintenance", "This Nextcloud is being updated."), ("old", "This Nextcloud is version 27.1.0. It needs version 28 or newer."),
+                 ("not_nextcloud", "This address is not a Nextcloud.")]
         for mode, words in cases:
             with self.subTest(mode=mode):
                 FAKE.reset()
@@ -498,9 +498,8 @@ class HubFlow(unittest.TestCase):
                 self.assertIn(words, r.text)
                 self.assertIn('aria-invalid="true"', r.text)
 
-    def test_odoo_words_unchanged_for_hub_free_pages(self):
+    def test_every_word_exists_in_three_languages(self):
         from open_connectors.pages import flow as pages
-        self.assertEqual(pages.t("ok.wrong", "en", app="Odoo"), "Not the right account? Delete the key in Odoo, then connect again.")
         for key in ("step.grant.nextcloud", "step.back", "paste.instead", "step.add.nextcloud", "step.paste.nextcloud",
                     "user.label", "password.label", "password.placeholder", "ok.wrong.nextcloud"):
             self.assertEqual(set(pages.T[key]), {"en", "fr", "de"}, key)

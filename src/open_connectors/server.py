@@ -72,7 +72,7 @@ class Application:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="open-connectors")
     sub = parser.add_subparsers(dest="command", required=True)
-    serve = sub.add_parser("serve", help="run the Hub connector")
+    serve = sub.add_parser("serve", help="run the Nextcloud connector")
     serve.add_argument("--config", default=None)
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)

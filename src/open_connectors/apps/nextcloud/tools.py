@@ -1,7 +1,6 @@
-"""Hub (Nextcloud) tools over WebDAV, per connection.
+"""Nextcloud tools over WebDAV, per connection.
 
-The eight file tools' logic, annotations, path rules and size caps are carried
-over from an earlier private implementation. Around them:
+How the eight file tools are guarded:
 
 - every request authenticates as the calling connection's own Nextcloud login
   name and app password (HTTP Basic, ``OCS-APIRequest: true``), read from the
@@ -81,14 +80,14 @@ OVERWRITE_ACTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, ide
 DESTRUCTIVE_ACTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 
 mcp = FastMCP(
-    name="Hub",
+    name="Nextcloud",
     instructions=(
         "Search before listing folders manually. Read only the relevant files. "
         "nextcloud_read extracts common document formats in memory and returns provenance metadata. "
         "When next_start_char is not null, continue from that offset only if the task needs more text. "
         "Every call acts as the connected person's own Nextcloud user, with that user's rights; "
         "nextcloud_connection_status names that user. "
-        "If Nextcloud refuses the app password, tell the person to connect the Hub again in their assistant."
+        "If Nextcloud refuses the app password, tell the person to connect Nextcloud again in their assistant."
     ),
     middleware=[AccountToolPolicy(app=APP, connect_tool=CONNECT_TOOL)],
 )
@@ -108,7 +107,7 @@ IdempotencyKey = Annotated[
         min_length=1,
         max_length=128,
         pattern=r"^[A-Za-z0-9._:-]+$",
-        json_schema_extra={"x-ebot-bookkeeping": "idempotency"},
+        json_schema_extra={"x-bookkeeping": "idempotency"},
         description=(
             "Optional caller-chosen key (1-128 characters: A-Z a-z 0-9 . _ : -). "
             "Repeating the call with the same key and arguments returns the recorded "
@@ -119,11 +118,11 @@ IdempotencyKey = Annotated[
 
 REFUSED_STORED_PASSWORD = (
     "Nextcloud refused this connection's app password; it has probably been deleted in Nextcloud "
-    "(Settings, Security). Ask the person to connect the Hub again in their assistant."
+    "(Settings, Security). Ask the person to connect Nextcloud again in their assistant."
 )
 
 
-class HubCredentialError(RuntimeError):
+class NextcloudCredentialError(RuntimeError):
     """This connection holds no usable Nextcloud credential; the message never carries it."""
 
 
@@ -140,7 +139,7 @@ def _connection() -> Any:
     try:
         return identity.current_connection()
     except identity.IdentityRefused as exc:
-        raise HubCredentialError(str(exc)) from None
+        raise NextcloudCredentialError(str(exc)) from None
 
 
 def _base() -> str:
@@ -151,7 +150,7 @@ def _dav_user() -> str:
     """The Nextcloud user whose files this call addresses: the one named at connect time."""
     user = _connection().remote_user
     if not user or "/" in user:
-        raise HubCredentialError("This connection names no Nextcloud user; connect the Hub again.")
+        raise NextcloudCredentialError("This connection names no Nextcloud user; connect Nextcloud again.")
     return user
 
 
@@ -159,7 +158,7 @@ def _auth() -> httpx.BasicAuth:
     secret = _connection().secret
     login_name, app_password = secret.get("login_name"), secret.get("app_password")
     if not isinstance(login_name, str) or not login_name or not isinstance(app_password, str) or not app_password:
-        raise HubCredentialError("This connection holds no Nextcloud app password; connect the Hub again.")
+        raise NextcloudCredentialError("This connection holds no Nextcloud app password; connect Nextcloud again.")
     return httpx.BasicAuth(login_name, app_password)
 
 
@@ -183,7 +182,7 @@ async def _request(method: str, url: str, *, timeout: float = 30.0, headers: dic
             return body
 
 
-# --- Paths (logic carried over) -------------------------------------------------
+# --- Paths -------------------------------------------------
 
 
 def _parts(value: str) -> list[str]:
@@ -362,7 +361,7 @@ def _build_search_body(query: str, root_path: str) -> bytes:
     return ET.tostring(search_request, encoding="utf-8", xml_declaration=True)
 
 
-# --- Document extraction, in memory (logic carried over) ----------------------
+# --- Document extraction, in memory ----------------------
 
 
 def _validate_office_package(data: bytes) -> None:
@@ -604,7 +603,7 @@ class ReadbackMismatch(RuntimeError):
     """The PUT returned, but an exact destination-byte confirmation did not."""
 
 
-def classify_hub_result(result: str) -> str:
+def classify_nextcloud_result(result: str) -> str:
     """Return "success", "definitive" (nothing was written) or "uncertain"."""
     if not result.startswith("Error"):
         return "success"
@@ -634,7 +633,7 @@ async def _keyed(tool: str, params: Any, *, execute: Any, already_done: Any = No
         arguments=_keyed_arguments(params),
         timeout=KEYED_TOOL_TIMEOUTS[tool],
         execute=execute,
-        classify=classify_hub_result,
+        classify=classify_nextcloud_result,
         already_done=already_done,
         describe=describe,
         upstream="Nextcloud",
@@ -738,21 +737,21 @@ async def nextcloud_connection_status() -> str:
 SEARCH_TIMEOUT = 30.0
 SEARCH_COOLDOWN = 180.0
 SEARCH_USE_PATH = (
-    "Not searched: the Hub's file-name search {why} Do not retry it. Use the file's path instead: nextcloud_list on "
+    "Not searched: this Nextcloud's file-name search {why} Do not retry it. Use the file's path instead: nextcloud_list on "
     "the folder you expect it in, then nextcloud_read or nextcloud_info on the file."
 )
 # One search at a time and the pause after a timeout are per connection (one person on one server):
-# a search by one person never blocks another person's search on the same Hub.
+# a search by one person never blocks another person's search on the same Nextcloud.
 _search_locks: dict[tuple[str, str], asyncio.Lock] = {}
 _search_quiet_until: dict[tuple[str, str], float] = {}
 
 
-# --- The eight file tools (logic carried over) ---------------------------------------
+# --- The eight file tools ---------------------------------------
 
 
 @mcp.tool(name="nextcloud_search", annotations=READ_ONLY)
 async def nextcloud_search(params: SearchInput) -> str:
-    """Search accessible Nextcloud file and folder names, over the whole tree. On a large Hub it is slow and may
+    """Search accessible Nextcloud file and folder names, over the whole tree. On a large Nextcloud it is slow and may
     answer that you should use the path: when you know where a file is, use nextcloud_list, nextcloud_info or
     nextcloud_read."""
     started = time.monotonic()
@@ -792,7 +791,7 @@ async def nextcloud_search(params: SearchInput) -> str:
     except httpx.TimeoutException:
         _search_quiet_until[key] = time.monotonic() + SEARCH_COOLDOWN
         LOGGER.warning("search failed error=timeout quiet_s=%d", int(SEARCH_COOLDOWN))
-        return SEARCH_USE_PATH.format(why="timed out: the Hub's file index is very large.")
+        return SEARCH_USE_PATH.format(why="timed out: this Nextcloud's file index is very large.")
     except Exception as exc:
         LOGGER.warning("search failed error=%s", type(exc).__name__)
         return _handle_error(exc)
@@ -875,10 +874,9 @@ async def _nextcloud_write(params: WriteInput) -> str:
         if len(data) > MAX_DOWNLOAD_BYTES:
             return f"Error: Upload exceeds the {MAX_DOWNLOAD_BYTES:,}-byte safety limit."
         await _request("PUT", _url(clean_path), timeout=300.0, headers={"Content-Type": content_type}, content=data)
-        # D458: an automatic file-home delivery is confirmed only after the
-        # bytes at the destination have been read back.  Returning the digest
-        # also gives that service an immutable receipt without exposing the
-        # connection or its credential.
+        # A write is confirmed only after the bytes at the destination have been read
+        # back. The digest is a receipt that exposes neither the connection nor its
+        # credential.
         saved, _saved_type = await _fetch_document(clean_path)
         if saved != data:
             raise ReadbackMismatch("Nextcloud read-back did not match the written bytes.")

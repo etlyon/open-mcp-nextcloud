@@ -9,9 +9,7 @@ recorded as uncertain and is never retried. Calls without a key, and previews,
 never reach this module. Keyed calls fail closed when the journal is not
 configured or not writable.
 
-Port of the 2026-09-12 Odoo mechanism (``services/odoo/idempotency.py`` at
-an earlier private implementation) with the account added to the key: two accounts using the
-same key never share a row.
+The account is part of the key: two accounts using the same key never share a row.
 """
 
 from __future__ import annotations
@@ -38,11 +36,11 @@ IdempotencyKey = Annotated[
         min_length=1,
         max_length=128,
         pattern=r"^[A-Za-z0-9._:-]+$",
-        json_schema_extra={"x-ebot-bookkeeping": "idempotency"},
+        json_schema_extra={"x-bookkeeping": "idempotency"},
         description=(
             "Optional caller-chosen key (1-128 characters: A-Z a-z 0-9 . _ : -). "
             "Repeating an executing call with the same key and arguments returns the "
-            "recorded result without writing to Odoo again; the same key with other "
+            "recorded result without writing to Nextcloud again; the same key with other "
             "arguments is refused. Previews never consume a key."
         ),
     ),
@@ -238,7 +236,7 @@ async def _uncertain(
     describe: Callable[[], Awaitable[dict[str, Any]]] | None,
     *,
     first_attempt: bool,
-    upstream: str = "Odoo",
+    upstream: str = "Nextcloud",
 ) -> str:
     check: dict[str, Any] | None = None
     if describe is not None:
@@ -289,7 +287,7 @@ async def _answer_existing(
     digest: str,
     existing: tuple[str, str, str | None],
     describe: Callable[[], Awaitable[dict[str, Any]]] | None,
-    upstream: str = "Odoo",
+    upstream: str = "Nextcloud",
 ) -> tuple[str, str]:
     status, stored_digest, recorded = existing
     if stored_digest != digest:
@@ -331,7 +329,7 @@ async def _execute_claimed(
     already_done: Callable[[], Awaitable[str | None]] | None,
     describe: Callable[[], Awaitable[dict[str, Any]]] | None,
     classify: Callable[[str], str],
-    upstream: str = "Odoo",
+    upstream: str = "Nextcloud",
     record: Callable[[str], str] | None = None,
 ) -> tuple[str, str]:
     """Run a claimed call once and record its outcome (``record`` picks what of a success is kept)."""
@@ -388,12 +386,12 @@ async def run_keyed(
     classify: Callable[[str], str],
     already_done: Callable[[], Awaitable[str | None]] | None = None,
     describe: Callable[[], Awaitable[dict[str, Any]]] | None = None,
-    upstream: str = "Odoo",
+    upstream: str = "Nextcloud",
     record: Callable[[str], str] | None = None,
 ) -> str:
     """Run one keyed write at most once per (account, tool, key); see the module docstring.
 
-    ``upstream`` names the app in the uncertain detail text (default ``Odoo``). ``record``, when given,
+    ``upstream`` names the app in the uncertain detail text (default ``Nextcloud``). ``record``, when given,
     turns a successful result into what the journal keeps and a repeat returns (default: all of it).
     """
     started = time.monotonic()

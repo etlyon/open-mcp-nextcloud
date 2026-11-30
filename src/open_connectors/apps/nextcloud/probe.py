@@ -1,11 +1,11 @@
-"""Nextcloud: is this address a usable Nextcloud (step B), and who granted this app password (step C)?
+"""Nextcloud: is this address a usable Nextcloud, and who granted this app password?
 
-Step B never needs a password: ``GET /status.php`` must answer JSON with
+Checking the address never needs a password: ``GET /status.php`` must answer JSON with
 ``installed`` true, ``maintenance`` and ``needsDbUpgrade`` false and a major
 version of at least :data:`MIN_MAJOR`. Version 1 supports Nextcloud installed
 at the root of its host only: any page path a person pastes is dropped.
 
-Step C is Nextcloud's own Login Flow v2. The connector starts it, shows the
+The sign-in is Nextcloud's own Login Flow v2. The connector starts it, shows the
 person the approval page, and polls until the person grants access. From
 Nextcloud's answers it keeps only two tokens, each checked against a strict
 pattern, and rebuilds every address from the checked server: a host or a
@@ -135,7 +135,7 @@ def _major(version: object) -> int | None:
 
 async def check_address(raw: str, *, transport: httpx.AsyncBaseTransport | None = None,
                         denied_hosts: frozenset[str] = frozenset()) -> NextcloudServer:
-    """Step B for Nextcloud. Raises :class:`net.AddressError` or :class:`NextcloudCheckError`."""
+    """Is this a usable Nextcloud? Raises :class:`net.AddressError` or :class:`NextcloudCheckError`."""
     origin = root_origin(raw)
     async with _client(denied_hosts=denied_hosts, transport=transport, timeout=net.PROBE_TIMEOUT,
                        headers={"Accept": "application/json"}) as client:

@@ -14,7 +14,7 @@ Set:
 The test person's files hold Documents/hello.txt, Documents/sample.pdf and Documents/sample.docx.
 
 The connector only ever calls public https servers, so this test reaches the private test server
-through a transport that maps https://nextcloud.test to it, like tests/test_real_odoo.py. The test
+through a transport that maps https://nextcloud.test to it. The test
 server names itself by its private address in what it answers (the Login Flow v2 poll address); the
 transport rewrites that address to nextcloud.test, exactly what a server published under that name
 answers (overwritehost). The scheme the server reports is kept, so a server behind a proxy that
@@ -46,7 +46,7 @@ GRANT = os.environ.get("OC_TEST_NEXTCLOUD_GRANT", "")
 NAME = os.environ.get("OC_TEST_NEXTCLOUD_NAME", "Test Person")
 EMAIL = os.environ.get("OC_TEST_NEXTCLOUD_EMAIL", "test.person@example.org")
 FAKE_HOST = "nextcloud.test"
-PUBLIC = "https://hub.connector.test"
+PUBLIC = "https://nextcloud.connector.test"
 CLAUDE_CB = "https://claude.ai/api/mcp/auth_callback"
 CONFIGURED = bool(TEST_URL and USER_FILE and APP_FILE)
 
@@ -296,7 +296,7 @@ class RealNextcloudSignIn(unittest.TestCase):
                 break
             self.assertEqual(page.status_code, 200, page.text)
         self.assertIsNotNone(done, "the connector never saw the grant")
-        self.assertIn("Hub is connected to Claude.", done.text)
+        self.assertIn("Nextcloud is connected to Claude.", done.text)
         self.assertIn(f"Signed in as {NAME} ({EMAIL})", done.text)
         tok = self.tokens(client_id, done.text, verifier)
         self.assertEqual(self.mcp(tok["access_token"], "initialize", {
@@ -354,7 +354,7 @@ class RealNextcloudSignIn(unittest.TestCase):
         self.assertIn(f'href="https://{FAKE_HOST}/" target="_blank"', page.text)
         bad = self.client.post(path + "/key", data={"csrf": csrf, "user": LOGIN, "key": "W" * 72})
         self.assertEqual(bad.status_code, 400)
-        self.assertIn("Hub refused this user name and app password.", bad.text)
+        self.assertIn("Nextcloud refused this user name and app password.", bad.text)
         self.client.get(path)
         ok = self.client.post(path + "/key", data={"csrf": csrf, "user": LOGIN, "key": self.app_password})
         self.assertEqual(ok.status_code, 200, ok.text)
@@ -392,7 +392,7 @@ class RealNextcloudTools(unittest.IsolatedAsyncioTestCase):
         self.transport = MapToTestServer(TEST_URL)
         self.saved = tools.TRANSPORT
         tools.TRANSPORT = self.transport
-        conn = Connection(conn_id="real-hub", app="nextcloud", server=f"https://{FAKE_HOST}", remote_user=LOGIN,
+        conn = Connection(conn_id="real-nextcloud", app="nextcloud", server=f"https://{FAKE_HOST}", remote_user=LOGIN,
                           client_id="t", resource="r", display={},
                           secret={"login_name": LOGIN, "app_password": Path(APP_FILE).read_text().strip()})
         self.CURRENT = CURRENT

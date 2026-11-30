@@ -1,10 +1,9 @@
 """Settings. Everything about a particular operator lives here, never in code.
 
-One process serves one app on its own public host, e.g. ``https://odoo.<domain>``:
+One process serves one app on its own public host, e.g. ``https://nextcloud.<domain>``:
 the connector address is ``<public_url>/mcp`` (the person types their server on
 the sign-in page) or ``<public_url>/<their-server-host>/mcp`` (server already
-named, so one assistant can hold two servers of the same app). An app that
-works by account, with no server to pick (kSuite), has ``<public_url>/mcp`` only.
+named, so one assistant can hold two servers of the same app).
 The sign-in server's issuer is ``public_url`` itself.
 
 The file is TOML (see ``config.example.toml``). Nothing in it is secret, and
@@ -37,7 +36,7 @@ class Settings:
     public_url: str
     state_dir: Path
     source_url: str
-    app: str = "odoo"
+    app: str = "nextcloud"
     other_assistants: bool = True
     maker_label: str = "open source"          # shown under the name, e.g. "by <maker> · open source"
     brand_dir: Path | None = None             # operator's look: stylesheets, logo, fonts (served at /brand/)
@@ -47,8 +46,6 @@ class Settings:
     assistants: tuple[Assistant, ...] = ()
     denied_hosts: frozenset[str] = field(default_factory=frozenset)
     allowed_servers: frozenset[str] = field(default_factory=frozenset)   # empty = any public server
-    allowed_mail_domains: frozenset[str] = field(default_factory=frozenset)   # kSuite: empty = any mailbox
-    send_recipient_domains: frozenset[str] = field(default_factory=frozenset)  # kSuite: empty = no mail leaves
 
     def server_allowed(self, host: str) -> bool:
         return not self.allowed_servers or host.lower() in self.allowed_servers
@@ -92,34 +89,6 @@ def _server_host(value: str) -> str:
     return normalize_address(value).host
 
 
-MAX_RECIPIENT_DOMAINS = 20
-
-
-def _mail_domain(value: str, setting: str = "allowed_mail_domains") -> str:
-    """A listed mail domain as its lower-case ASCII (IDNA) name: at least two labels, no '@', '/' or '\\'."""
-    import idna
-    text = value.strip().rstrip(".").lower()
-    if not text or len(text) > 253 or any(ch in text for ch in "@/\\:*") or any(ch.isspace() for ch in text):
-        raise ValueError(f"{setting}: not a mail domain: {value!r}")
-    try:
-        ascii_name = idna.encode(text, uts46=True).decode("ascii").lower()
-    except idna.IDNAError:
-        raise ValueError(f"{setting}: not a mail domain: {value!r}") from None
-    if len(ascii_name.split(".")) < 2:
-        raise ValueError(f"{setting}: not a mail domain: {value!r}")
-    return ascii_name
-
-
-def _recipient_domains(values: object) -> frozenset[str]:
-    """kSuite's send_recipient_domains: at most 20 exact mail domains (no wildcard, no subdomain match)."""
-    if not isinstance(values, list):
-        raise ValueError("send_recipient_domains must be a list of mail domains")
-    domains = frozenset(_mail_domain(str(d), "send_recipient_domains") for d in values)
-    if len(domains) > MAX_RECIPIENT_DOMAINS:
-        raise ValueError(f"send_recipient_domains: at most {MAX_RECIPIENT_DOMAINS} domains")
-    return domains
-
-
 def load(path: str | os.PathLike[str] | None = None) -> Settings:
     path = path or os.environ.get("OPEN_CONNECTORS_CONFIG", "/etc/open-mcp-nextcloud/config.toml")
     raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
@@ -141,12 +110,9 @@ def load(path: str | os.PathLike[str] | None = None) -> Settings:
     app = str(raw.get("app", "nextcloud"))
     if app != "nextcloud":
         raise ValueError(f"this repository is open-mcp-nextcloud; app must be 'nextcloud', got {app!r}")
-    if app == "ksuite" and raw.get("allowed_servers"):
-        raise ValueError("allowed_servers does not apply to kSuite (there is no server to pick): use allowed_mail_domains")
-    if app != "ksuite" and raw.get("allowed_mail_domains"):
-        raise ValueError("allowed_mail_domains applies to kSuite only")
-    if app != "ksuite" and raw.get("send_recipient_domains"):
-        raise ValueError("send_recipient_domains applies to kSuite only")
+    for name in ("allowed_mail_domains", "send_recipient_domains"):
+        if raw.get(name):
+            raise ValueError(f"{name} does not apply to this connector: use allowed_servers")
     source_url = str(raw.get("source_url", "")).strip()
     if not source_url.startswith("https://"):
         raise ValueError("source_url (the public source code, AGPL-3.0 section 13) must be an https URL")
@@ -164,7 +130,5 @@ def load(path: str | os.PathLike[str] | None = None) -> Settings:
         assistants=tuple(assistants),
         denied_hosts=frozenset(str(h).lower() for h in raw.get("denied_hosts", [])),
         allowed_servers=frozenset(_server_host(str(h)) for h in raw.get("allowed_servers", [])),
-        allowed_mail_domains=frozenset(_mail_domain(str(d)) for d in raw.get("allowed_mail_domains", [])),
-        send_recipient_domains=_recipient_domains(raw.get("send_recipient_domains", [])),
         max_open_flows=int(raw.get("max_open_flows", 500)),
     )

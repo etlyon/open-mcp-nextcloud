@@ -1,6 +1,6 @@
-"""Nextcloud's part of the sign-in (people read "Hub"): what the pages call for steps B and C.
+"""Nextcloud's part of the sign-in: what the pages call for the address and for Grant access.
 
-Step C is Nextcloud Login Flow v2 (``LOGIN_FLOW``): the person grants access in
+The sign-in is Nextcloud Login Flow v2 (``LOGIN_FLOW``): the person grants access in
 their own Nextcloud and the connector receives an app password of its own. The
 fallback is a pasted user name and app password (``EXTRA_FIELD`` names the
 second box). The app password is deleted in Nextcloud when the connection is
@@ -18,7 +18,7 @@ from open_connectors.apps.nextcloud import probe
 NAME = "nextcloud"
 CheckError = probe.NextcloudCheckError
 ROOT_ONLY = probe.ROOT_ONLY             # a pasted page address (with ?dir=… and all) keeps only its host
-LOGIN_FLOW = True                       # step C: Grant access in Nextcloud, paste as the fallback
+LOGIN_FLOW = True                       # Grant access in Nextcloud, paste as the fallback
 LOGIN_FLOW_SECONDS = probe.LOGIN_FLOW_SECONDS
 EXTRA_FIELD = "user"                    # the paste fallback's second box: the user name
 TRANSPORT: httpx.AsyncBaseTransport | None = None   # tests only (an in-process fake Nextcloud)
@@ -57,7 +57,7 @@ async def on_disconnect(server_url: str, secret: dict[str, Any], *,
 
 
 def open_url(server_url: str) -> str:
-    """Where "Open Hub" goes for the paste fallback: the person's own Nextcloud, nothing else."""
+    """Where "Open Nextcloud" goes for the paste fallback: the person's own Nextcloud, nothing else."""
     return probe.root_origin(server_url).url + "/"
 
 

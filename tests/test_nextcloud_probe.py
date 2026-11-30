@@ -1,5 +1,5 @@
-"""Hub (Nextcloud) sign-in pieces against the fake Nextcloud: address check, Login Flow v2,
-identity, app password deletion, listed servers; and Odoo left exactly as it was."""
+"""Nextcloud sign-in pieces against the fake Nextcloud: address check, Login Flow v2,
+identity, app password deletion, listed servers."""
 
 from __future__ import annotations
 
@@ -98,24 +98,23 @@ class Probe(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await probe.delete_app_password(f"https://{HOST}", LOGIN_NAME, "unknown-" + "u" * 30, transport=self.t))
         self.assertFalse(await probe.delete_app_password("not an address", LOGIN_NAME, PASTED, transport=self.t))
 
-    def test_app_passwords_never_get_a_reminder(self):
+    def test_app_passwords_carry_no_end_date(self):
         from open_connectors.apps.nextcloud import adapter
-        from open_connectors.reminder import reminder_text
         who = probe.NextcloudIdentity(user_id="alice", login_name=LOGIN_NAME, name="A", email="")
-        self.assertIsNone(reminder_text("nextcloud", adapter.secret(PASTED, who)))
+        self.assertNotIn("expires_at", adapter.secret(PASTED, who))
         self.assertEqual(adapter.display(who)["label"], "A")
         self.assertEqual(adapter.remote_user(who), "alice")
 
 
-class ListedHubServers(unittest.TestCase):
-    """allowed_servers is checked before any contact with the typed host, as for Odoo."""
+class ListedServers(unittest.TestCase):
+    """allowed_servers is checked before any contact with the typed host."""
 
     def test_unlisted_refused_without_contact(self):
         FAKE.reset()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         conf = Path(tmp.name) / "config.toml"
-        conf.write_text(f'public_url = "https://hub.connector.test"\napp = "nextcloud"\nstate_dir = "{tmp.name}/state"\n'
+        conf.write_text(f'public_url = "https://nextcloud.connector.test"\napp = "nextcloud"\nstate_dir = "{tmp.name}/state"\n'
                         f'source_url = "https://code.example.org/x"\nallowed_servers = ["files.example.net"]\n')
         os.environ["OPEN_CONNECTORS_JOURNAL"] = f"{tmp.name}/journal.sqlite"
         from open_connectors import config, server
@@ -123,10 +122,10 @@ class ListedHubServers(unittest.TestCase):
         saved = adapter.TRANSPORT
         adapter.TRANSPORT = FAKE.transport
         self.addCleanup(setattr, adapter, "TRANSPORT", saved)
-        with TestClient(server.Application(config.load(conf)), base_url="https://hub.connector.test",
+        with TestClient(server.Application(config.load(conf)), base_url="https://nextcloud.connector.test",
                         follow_redirects=False) as client:
-            from tests.test_hub_flow import HubFlow, csrf_of
-            t = HubFlow()
+            from tests.test_nextcloud_flow import NextcloudFlow, csrf_of
+            t = NextcloudFlow()
             t.client = client
             client_id = t.register()
             _, path = t.start(client_id)

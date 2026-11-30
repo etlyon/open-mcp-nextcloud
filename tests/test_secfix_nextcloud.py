@@ -1,4 +1,4 @@
-"""Hub-only security fixes (SECFIX13). No network. No credential file."""
+"""Security rules of the Nextcloud sign-in and tools. No network. No credential file."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from open_connectors.apps.nextcloud import tools
 from open_connectors.pdf_text import PdfTextError, extract_office_text, extract_pdf_text
 
 
-class HubSecurity(unittest.TestCase):
+class NextcloudSecurity(unittest.TestCase):
     def test_errors_do_not_return_exception_text(self):
         class Boom(Exception):
             def __str__(self) -> str:
