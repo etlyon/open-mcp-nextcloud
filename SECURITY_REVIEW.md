@@ -4,13 +4,13 @@ This page is about version **0.2.0**, the version published here (tag `v0.2.0`).
 
 ## Result
 
-Independent source reviews found no open critical, high or medium issue in version 0.2.0.
+One independent source review on 0.2.0 found no open critical, high or medium issue. The earlier independent reviews were on the code before it.
 
 Automated checks on this version:
 
 - Tests: **60 of 73 passed**; thirteen tests that need a real Nextcloud were skipped.
 - `pip-audit` on the exact, hash-locked libraries: **no known vulnerabilities**.
-- Semgrep, Python and secrets rules: **0 findings**.
+- Semgrep, the free Python and secrets rules: **0 findings**.
 - gitleaks on the complete history: **0 leaks**.
 - Every library is locked by hash; the container installs with `--require-hashes --no-deps` and runs as uid 10001.
 
