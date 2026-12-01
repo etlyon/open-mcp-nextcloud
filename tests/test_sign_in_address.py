@@ -1,6 +1,7 @@
 """Where a finished sign-in goes, and what the page says about it. No network."""
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -14,6 +15,7 @@ from open_connectors.oauth.server import AuthServer
 from open_connectors.store import Store
 
 CODE = "https://claude.ai/oauth/claude-code-client-metadata"
+APP_NAME = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]["name"].removeprefix("open-mcp-")
 NOT_LOCAL = [
     "http://evil.example\\@localhost/callback", "http://evil.example\\@localhost:1/callback",
     "http://user@localhost/callback", "http://user:pass@localhost/callback", "http://@localhost/callback",
@@ -33,7 +35,7 @@ BAD_HOSTS = [
 
 
 class App:
-    NAME = "odoo"
+    NAME = APP_NAME
     LOGIN_FLOW = False
 
 

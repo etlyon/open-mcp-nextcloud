@@ -4,11 +4,11 @@ This page is about version **0.2.0**, the version published here (tag `v0.2.0`).
 
 ## Result
 
-One independent source review on 0.2.0 found no open critical, high or medium issue. The earlier independent reviews were on the code before it.
+One independent source review checked the sign-in fix in 0.2.0. Its complete findings list is kept separately; findings outside this release are planned for 0.2.x. The earlier independent reviews were on the code before it.
 
 Automated checks on this version:
 
-- Tests: **76 of 89 passed**; thirteen tests that need a real Nextcloud were skipped.
+- Tests: **100 run; 87 passed; 13 skipped**. The skipped tests need a real account.
 - `pip-audit` on the exact, hash-locked libraries: **no known vulnerabilities**.
 - Semgrep, the free Python and secrets rules: **0 findings**.
 - gitleaks on the complete history: **0 leaks**.
