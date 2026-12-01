@@ -81,6 +81,8 @@ Two Nextcloud servers in one assistant: add one address per server, with the ser
 3. It stops the connector, copies its data aside, starts the new version and checks it: `/healthz` answers, and `/mcp` without a sign-in is refused.
 4. If the check fails, the files, the image and the data of the version before come back, and that release is not tried again.
 
+An update that was cut off half way is put right by the next run. Files of this folder that you changed by hand stop an update before it begins: your own settings belong in `.env`, `connector.toml` and `compose.override.yaml`.
+
 What happened is in `update.log`. If there is a program `./notify`, it is called with a failure as its argument: put there what tells you (a mail, a chat message).
 
 An update runs the code its publisher released. Whoever can publish a release can change what runs on your server: if you want to read it first, leave the weekly check off.

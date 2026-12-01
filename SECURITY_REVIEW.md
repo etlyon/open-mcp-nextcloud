@@ -8,7 +8,7 @@ One independent source review on 0.2.0 found no open critical, high or medium is
 
 Automated checks on this version:
 
-- Tests: **62 of 75 passed**; thirteen tests that need a real Nextcloud were skipped.
+- Tests: **70 of 83 passed**; thirteen tests that need a real Nextcloud were skipped.
 - `pip-audit` on the exact, hash-locked libraries: **no known vulnerabilities**.
 - Semgrep, the free Python and secrets rules: **0 findings**.
 - gitleaks on the complete history: **0 leaks**.

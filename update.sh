@@ -58,15 +58,32 @@ works() {
 
 start() { docker compose up -d --no-build --remove-orphans; }
 
-# Everything as it was before: the files, the image and the data.
+# before-update holds what an update changes. Its file "running" names the release being put in place: it is written
+# after the rest, and .installed naming that same release is what ends the update well.
+# Every step can be killed and the next run goes on from there: so "running" goes first when the copy is done with.
+end() {
+  sync
+  rm -f before-update/running
+  rm -rf before-update
+}
+
+installed() { cat .installed 2>/dev/null || echo none; }
+
+set_installed() {
+  echo "$1" >.installed.new
+  mv .installed.new .installed
+}
+
+# Everything as it was before: the files, the image and the data. The first step that fails ends it, and the copy stays.
 back() {
-  docker compose stop connector || true
-  git_ checkout -q "$(cat before-update/commit)"
-  cp -p before-update/env .env
-  docker compose create --no-build --force-recreate connector
-  empty_data
-  docker cp -a before-update/data/. "$(docker compose ps -aq connector):/data/"
-  start
+  { docker compose stop connector || true; } &&
+    rm -f .git/index.lock &&
+    git_ checkout -q -f "$(cat before-update/commit)" &&
+    cp -p before-update/env .env &&
+    docker compose create --no-build --force-recreate connector &&
+    empty_data &&
+    docker cp -a before-update/data/. "$(docker compose ps -aq connector):/data/" &&
+    start
 }
 
 # Only this connector's own volume, through its own image.
@@ -76,10 +93,13 @@ empty_data() {
 
 update() {
   [ -f connector.toml ] || { echo "First copy config.example.toml to connector.toml and set public_url."; exit 1; }
-  if [ -e before-update/running ]; then
+  if [ -e before-update/running ] && [ "$(cat before-update/running)" != "$(installed)" ]; then
     say "The last update did not finish: going back first."
-    back
-    rm -rf before-update
+    back || { tell "Going back to $(installed) did not work. The copy of its data is in before-update. Look at: docker compose logs"; exit 1; }
+    end
+  elif [ -e before-update ]; then
+    start || tell "$(installed) does not start. Look at: docker compose logs"
+    end
   fi
   origin=$(git_ remote get-url origin)
   origin=${origin%.git}
@@ -87,7 +107,7 @@ update() {
   latest=$(curl -fsSL -m 60 -o /dev/null -w '%{url_effective}' "$releases/latest") || { tell "The latest release cannot be read."; exit 1; }
   tag=${latest##*/}
   echo "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || { tell "No stable release was found."; exit 1; }
-  now=$(cat .installed 2>/dev/null || echo none)
+  now=$(installed)
   if [ "$now" = "$tag" ]; then say "$tag is the latest stable release; nothing to do."; return; fi
   if [ "$now" != none ] && [ "$(printf '%s\n%s\n' "$now" "$tag" | sort -V | tail -1)" = "$now" ]; then
     say "$now is newer than the latest stable release $tag; nothing to do."
@@ -111,7 +131,7 @@ update() {
     git_ checkout -q "$tag" || { tell "The files of $tag cannot be put in place."; exit 1; }
     set_env IMAGE "$image"
     if start && works; then
-      echo "$tag" >.installed
+      set_installed "$tag"
       say "Installed $tag."
       return
     fi
@@ -120,29 +140,34 @@ update() {
     exit 1
   fi
 
-  rm -rf before-update
+  if ! git_ diff --quiet HEAD; then
+    tell "Files of this folder were changed by hand (see: git status), so $tag was not taken. Own settings belong in .env, connector.toml and compose.override.yaml."
+    exit 1
+  fi
   mkdir -m 700 before-update
   git_ rev-parse HEAD >before-update/commit
   cp -p .env before-update/env
-  docker compose stop connector
-  if ! docker cp -a "$(docker compose ps -aq connector):/data" before-update/data; then
+  if ! docker compose stop connector || ! docker cp -a "$(docker compose ps -aq connector):/data" before-update/data; then
     start || true
+    end
     tell "The data could not be copied aside before $tag. $now goes on."
     exit 1
   fi
-  touch before-update/running
+  sync
+  echo "$tag" >before-update/running
   if git_ checkout -q "$tag" && set_env IMAGE "$image" && start && works; then
-    echo "$tag" >.installed
-    rm -rf before-update .failed
+    set_installed "$tag"
+    end
+    rm -f .failed
     say "Updated from $now to $tag."
     return
   fi
   echo "$tag" >.failed
   if back && works; then
-    rm -rf before-update
+    end
     tell "The update to $tag failed its check. $now is back and answers."
   else
-    tell "The update to $tag failed, and $now does not answer either. Look at: docker compose logs"
+    tell "The update to $tag failed, and $now does not answer either. The copy of its data is in before-update. Look at: docker compose logs"
   fi
   exit 1
 }

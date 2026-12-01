@@ -1,0 +1,216 @@
+"""update.sh, the real script, killed at each of its steps and run again. Docker and the release page are stood in."""
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = (ROOT / "update.sh").read_text()
+APP = SCRIPT.split("\nAPP=")[1].split("\n")[0]
+NAME = f"open-mcp-{APP}"
+
+# Every command the script calls goes through this first: it counts, and kills the script where the test says.
+STEP = r"""#!/bin/sh
+name=${0##*/}
+read -r n <"$S/n"; n=$((n + 1)); echo $n >"$S/n"
+echo "$n $name $*" >>"$S/log"
+run() { if [ -x "$S/fake/$name" ]; then "$S/fake/$name" "$@"; else PATH=$REAL "$name" "$@"; fi; }
+[ "$FAIL" = "" ] || case "$name $*" in $FAIL) exit 1 ;; esac
+[ "$n" = "$AT" ] || { run "$@"; exit; }
+case "$MODE$name" in after*) run "$@" ;; halfrm) PATH=$REAL rm -rf before-update/data/* before-update/commit ;;
+  halfgit) echo half >MARK; echo lock >.git/index.lock ;; esac
+read -r pid <"$S/pid"; kill -9 "$pid"; exit 1
+"""
+DOCKER = r"""#!/bin/sh
+export PATH=$REAL
+image() { sed -n 's/^IMAGE=.*@sha256:\(.\).*/\1/p' .env; }
+case "$*" in
+  pull*) ;;
+  "compose stop"*) echo stopped >"$S/state" ;;
+  "compose create"*) image >"$S/image"; echo stopped >"$S/state" ;;
+  "compose ps -aq"*) [ ! -f "$S/image" ] || echo id ;;
+  "compose run"*) rm -rf "$S/volume"; mkdir "$S/volume" ;;
+  "cp -a id:/data "*) cp -a "$S/volume" "$4" ;;
+  "cp -a "*) cp -a "$3" "$S/volume/" ;;
+  "compose up"*) image >"$S/image"; echo running >"$S/state"
+    if [ "$(image)" = b ]; then echo broken >"$S/volume/people"; echo x >"$S/volume/new-file"; fi ;;
+  *) echo "docker $*: not expected" >&2; exit 1 ;;
+esac
+"""
+CURL = r"""#!/bin/sh
+export PATH=$REAL
+for url; do :; done
+case "$*" in
+  *"-X POST"*) url=$4 ; printf 401 ;;
+  */healthz*) [ "$(cat "$S/state")" = running ] && [ "$(cat "$S/image")" != b ] && printf '{"status":"ok","app":"%s"}' "$APP" ;;
+  */latest*) printf 'http://x/releases/tag/%s' "$(cat "$S/latest")" ;;
+  */image.txt*) t=${url%/image.txt}; cat "$S/images/${t##*/}" ;;
+esac
+"""
+
+
+@unittest.skipUnless(shutil.which("flock") and shutil.which("git"), "needs flock and git")
+class UpdateTests(unittest.TestCase):
+    """v1 is installed and holds a person; v2 is the next release, good (a digest of c) or bad (of b); v3 is good."""
+
+    def setUp(self):
+        self.box = Path(tempfile.mkdtemp(prefix="update-"))
+        self.addCleanup(shutil.rmtree, self.box, True)
+        self.count = 0
+
+    def tree(self, second="c", installed=True):
+        self.count += 1
+        self.s = s = self.box / str(self.count)
+        self.home = home = s / "home"
+        for d in ("bin", "fake", "images", "volume", f"x/{NAME}"):
+            (s / d).mkdir(parents=True)
+        for path, text in ((s / "step", STEP), (s / "fake/docker", DOCKER), (s / "fake/curl", CURL), (s / "fake/sleep", "#!/bin/sh\n")):
+            path.write_text(text)
+            path.chmod(0o755)
+        for name in ("docker", "curl", "sleep", "git", "rm", "cp", "mv", "cat", "touch", "mkdir", "sync"):
+            (s / "bin" / name).symlink_to(s / "step")
+        git = lambda *a, cwd=s / f"x/{NAME}": subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *a], cwd=cwd, check=True, capture_output=True)
+        git("init", "-q", "-b", "main")
+        shutil.copy(ROOT / "update.sh", s / f"x/{NAME}")
+        for n, letter in enumerate(("a", second, "d"), 1):
+            tag = f"v0.2.{n}"
+            (s / f"x/{NAME}/MARK").write_text(tag)
+            git("add", "-A")
+            git("commit", "-qm", tag)
+            git("tag", tag)
+            (s / "images" / tag).write_text(f"localhost:5000/x/{NAME}@sha256:{letter * 64}\n")
+        git("clone", "-q", str(s / f"x/{NAME}"), str(home), cwd=s)
+        (home / "connector.toml").write_text("x")
+        (s / "volume/people").write_text("person")
+        self.latest("v0.2.1")
+        if installed:
+            self.assertEqual(self.run_().returncode, 0)
+            self.latest("v0.2.2")
+
+    def latest(self, tag):
+        (self.s / "latest").write_text(tag + "\n")
+
+    def run_(self, at=0, mode="", fail=""):
+        (self.s / "n").write_text("0\n")
+        (self.s / "log").write_text("")
+        real = os.environ["PATH"]
+        env = dict(os.environ, S=str(self.s), REAL=real, PATH=f"{self.s}/bin:{real}", AT=str(at), MODE=mode, FAIL=fail, APP=APP)
+        run = subprocess.run(["/bin/sh", "-c", 'echo $$ >"$S/pid"; exec ./update.sh'], cwd=self.home, env=env, capture_output=True, text=True)
+        subprocess.run(["flock", "-w", "20", ".update-lock", "true"], cwd=self.home, check=True)
+        return run
+
+    def steps(self):
+        return [line.split(" ", 1)[1] for line in (self.s / "log").read_text().splitlines()]
+
+    def is_on(self, tag, image, said=""):
+        """The release, its files, its image and the data belong together, it runs, and nothing is left over."""
+        here = {"installed": (self.home / ".installed").read_text().strip(), "files": (self.home / "MARK").read_text(),
+                "image": (self.s / "image").read_text().strip(), "state": (self.s / "state").read_text().strip(),
+                "data": sorted((p.name, p.read_text()) for p in (self.s / "volume").iterdir()),
+                "copy": (self.home / "before-update").exists()}
+        self.assertEqual(here, {"installed": tag, "files": tag, "image": image, "state": "running",
+                                "data": [("people", "person")], "copy": False}, said)
+
+    def kills(self, then, second="c", installed=True, first=None):
+        """One case for each step of a run and each way to die there; `then` looks at what the next run makes of it."""
+        def begin():
+            self.tree(second, installed)
+            if first:
+                self.assertEqual(self.run_(*first).returncode, -9)
+
+        begin()
+        self.run_()
+        steps = self.steps()
+        for at, step in enumerate(steps, 1):
+            if step in steps[max(0, at - 3):at - 1] and step in steps[at:at + 2]:
+                continue                                     # the waiting for an answer: its first and last round are enough
+            for mode in ("before", "after") + (("half",) if step == "rm -rf before-update" or installed and "checkout" in step else ()):
+                with self.subTest(killed=f"{mode} {at}: {step}"):
+                    begin()
+                    self.assertEqual(self.run_(at, mode).returncode, -9)
+                    then()
+
+    def step_of(self, start, second="b"):
+        self.tree(second)
+        self.run_()
+        return next(n for n, step in enumerate(self.steps(), 1) if step.startswith(start))
+
+    def then_a_good_one(self):
+        self.latest("v0.2.3")
+        self.run_()
+        self.is_on("v0.2.3", "d")
+
+    def test_a_kill_anywhere_in_a_good_update_still_ends_on_the_new_release(self):
+        def then():
+            again = self.run_()
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.is_on("v0.2.2", "c", again.stdout)
+        self.kills(then)
+
+    def test_a_kill_anywhere_in_a_bad_update_gives_the_old_release_back_and_then_takes_a_good_one(self):
+        def then():
+            again = self.run_()
+            self.is_on("v0.2.1", "a", again.stdout + again.stderr)
+            self.then_a_good_one()
+        self.kills(then, "b")
+
+    def test_a_kill_anywhere_while_going_back_loses_nothing(self):
+        up = self.step_of("docker compose up")
+
+        def then():
+            self.then_a_good_one()
+        self.kills(then, "b", first=(up, "after"))
+
+    def test_a_kill_anywhere_in_the_first_install_is_taken_up_again(self):
+        def then():
+            self.run_()
+            self.is_on("v0.2.1", "a")
+        self.kills(then, installed=False)
+
+    def test_the_copy_of_the_data_stays_until_it_is_back(self):
+        up = self.step_of("docker compose up")
+        for step in ("docker cp -a before-update/data/. id:/data/", "docker compose create *", "docker compose run *"):
+            for first in (None, (up, "after")):              # in the update itself, and in the run after a killed one
+                with self.subTest(fails=step, after_a_kill=bool(first)):
+                    self.tree("b")
+                    if first:
+                        self.run_(*first)
+                    run = self.run_(fail=step)
+                    self.assertEqual(run.returncode, 1, run.stdout)
+                    self.assertIn("v0.2.1", (self.home / "update.log").read_text().splitlines()[-1])
+                    self.assertEqual((self.home / "before-update/data/people").read_text(), "person")
+                    self.then_a_good_one()
+
+    def test_a_stop_that_fails_leaves_it_running(self):
+        self.tree()
+        run = self.run_(fail="docker compose stop *")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("v0.2.1 goes on", run.stdout)
+        self.assertEqual((self.s / "state").read_text().strip(), "running")
+        self.run_()
+        self.is_on("v0.2.2", "c")
+
+    def test_files_changed_by_hand_are_kept_and_the_update_is_not_taken(self):
+        self.tree()
+        (self.home / "MARK").write_text("by hand")
+        run = self.run_()
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("changed by hand", run.stdout)
+        self.assertEqual((self.home / "MARK").read_text(), "by hand")
+        self.assertEqual((self.s / "state").read_text().strip(), "running")
+
+    def test_a_kill_before_anything_changed_does_not_leave_it_stopped(self):
+        stop = self.step_of("docker compose stop", "c")
+        self.tree()
+        self.run_(stop, "after")
+        self.assertEqual((self.s / "state").read_text().strip(), "stopped")
+        self.run_(fail="curl *latest*")                      # the release page does not answer
+        self.assertEqual((self.s / "state").read_text().strip(), "running")
+
+
+if __name__ == "__main__":
+    unittest.main()
