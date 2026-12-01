@@ -8,11 +8,11 @@ One independent source review on 0.2.0 found no open critical, high or medium is
 
 Automated checks on this version:
 
-- Tests: **70 of 83 passed**; thirteen tests that need a real Nextcloud were skipped.
+- Tests: **76 of 89 passed**; thirteen tests that need a real Nextcloud were skipped.
 - `pip-audit` on the exact, hash-locked libraries: **no known vulnerabilities**.
 - Semgrep, the free Python and secrets rules: **0 findings**.
 - gitleaks on the complete history: **0 leaks**.
-- Every library is locked by hash; the container installs with `--require-hashes --no-deps` and runs as uid 10001.
+- Every library, and the tool that packs the code, is locked by hash; the container installs them with `--require-hashes --no-deps`, its base images are taken by digest, and it runs as uid 10001.
 
 ## What was looked at
 

@@ -1,4 +1,5 @@
-"""update.sh, the real script, killed at each of its steps and run again. Docker and the release page are stood in."""
+"""update.sh, the real script: what it refuses, and killed at each of its steps and run again.
+Docker and the release page are stood in. The keys are made for the test, open nothing, and are gone when it ends."""
 import os
 import shutil
 import subprocess
@@ -47,12 +48,12 @@ case "$*" in
   *"-X POST"*) url=$4 ; printf 401 ;;
   */healthz*) [ "$(cat "$S/state")" = running ] && [ "$(cat "$S/image")" != b ] && printf '{"status":"ok","app":"%s"}' "$APP" ;;
   */latest*) printf 'http://x/releases/tag/%s' "$(cat "$S/latest")" ;;
-  */image.txt*) t=${url%/image.txt}; cat "$S/images/${t##*/}" ;;
+  */download/*) while [ "$1" != -o ]; do shift; done; cp "$S/releases/${url##*/download/}" "$2" ;;
 esac
 """
 
 
-@unittest.skipUnless(shutil.which("flock") and shutil.which("git"), "needs flock and git")
+@unittest.skipUnless(all(shutil.which(x) for x in ("flock", "git", "ssh-keygen")), "needs flock, git and ssh-keygen")
 class UpdateTests(unittest.TestCase):
     """v1 is installed and holds a person; v2 is the next release, good (a digest of c) or bad (of b); v3 is good."""
 
@@ -60,29 +61,35 @@ class UpdateTests(unittest.TestCase):
         self.box = Path(tempfile.mkdtemp(prefix="update-"))
         self.addCleanup(shutil.rmtree, self.box, True)
         self.count = 0
+        for name in ("the", "next", "another"):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", self.box / name], check=True)
+
+    def key(self, name):
+        return 'release namespaces="open-mcp-release" ' + (self.box / f"{name}.pub").read_text()
 
     def tree(self, second="c", installed=True):
         self.count += 1
         self.s = s = self.box / str(self.count)
         self.home = home = s / "home"
-        for d in ("bin", "fake", "images", "volume", f"x/{NAME}"):
+        for d in ("bin", "fake", "releases", "volume", f"x/{NAME}"):
             (s / d).mkdir(parents=True)
         for path, text in ((s / "step", STEP), (s / "fake/docker", DOCKER), (s / "fake/curl", CURL), (s / "fake/sleep", "#!/bin/sh\n")):
             path.write_text(text)
             path.chmod(0o755)
-        for name in ("docker", "curl", "sleep", "git", "rm", "cp", "mv", "cat", "touch", "mkdir", "sync"):
+        for name in ("docker", "curl", "sleep", "git", "ssh-keygen", "rm", "cp", "mv", "cat", "touch", "mkdir", "sync"):
             (s / "bin" / name).symlink_to(s / "step")
-        git = lambda *a, cwd=s / f"x/{NAME}": subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *a], cwd=cwd, check=True, capture_output=True)
+        git = self.git = lambda *a, cwd=s / f"x/{NAME}": subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout
         git("init", "-q", "-b", "main")
         shutil.copy(ROOT / "update.sh", s / f"x/{NAME}")
+        (s / f"x/{NAME}/release-key").write_text(self.key("the"))
         for n, letter in enumerate(("a", second, "d"), 1):
             tag = f"v0.2.{n}"
             (s / f"x/{NAME}/MARK").write_text(tag)
             git("add", "-A")
             git("commit", "-qm", tag)
             git("tag", tag)
-            (s / "images" / tag).write_text(f"localhost:5000/x/{NAME}@sha256:{letter * 64}\n")
+            self.publish(tag, letter)
         git("clone", "-q", str(s / f"x/{NAME}"), str(home), cwd=s)
         (home / "connector.toml").write_text("x")
         (s / "volume/people").write_text("person")
@@ -90,6 +97,15 @@ class UpdateTests(unittest.TestCase):
         if installed:
             self.assertEqual(self.run_().returncode, 0)
             self.latest("v0.2.2")
+
+    def publish(self, tag, letter, name=NAME, signed_tag=None, key="the", namespace="open-mcp-release", repository=f"x/{NAME}"):
+        folder = self.s / "releases" / tag
+        folder.mkdir(exist_ok=True)
+        text = f"{name} {signed_tag or tag}\ncommit {self.git('rev-parse', tag).strip()}\nimage localhost:5000/{repository}@sha256:{letter * 64}\n"
+        (folder / "release.txt").write_text(text)
+        (folder / "release.txt.sig").unlink(missing_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", self.box / key, "-n", namespace, folder / "release.txt"], check=True, capture_output=True)
+        return folder
 
     def latest(self, tag):
         (self.s / "latest").write_text(tag + "\n")
@@ -143,6 +159,88 @@ class UpdateTests(unittest.TestCase):
         self.latest("v0.2.3")
         self.run_()
         self.is_on("v0.2.3", "d")
+
+    def bad_releases(self):
+        """What somebody who holds the release page, but not the key, can put there."""
+        def edit(name, old, new):
+            path = self.s / "releases/v0.2.2" / name
+            self.assertIn(old, path.read_text())
+            path.write_text(path.read_text().replace(old, new))
+
+        def moved_tag():
+            (self.s / f"x/{NAME}/MARK").write_text("other files")
+            self.git("commit", "-qam", "other files")
+            self.git("tag", "-f", "v0.2.2")
+
+        release = lambda: self.s / "releases/v0.2.2"
+        return {
+            "no signature": (lambda: (release() / "release.txt.sig").unlink(), "no signature"),
+            "no release.txt": (lambda: (release() / "release.txt").unlink(), "no signature"),
+            "an empty signature": (lambda: (release() / "release.txt.sig").write_text(""), "is wrong"),
+            "another key": (lambda: self.publish("v0.2.2", "c", key="another"), "is wrong"),
+            "our key, but for something else": (lambda: self.publish("v0.2.2", "c", namespace="file"), "is wrong"),
+            "something that is no signature": (lambda: (release() / "release.txt.sig").write_text((self.box / "the.pub").read_text()), "is wrong"),
+            "the signature of another release": (lambda: shutil.copy(self.s / "releases/v0.2.1/release.txt.sig", release()), "is wrong"),
+            "the image changed afterwards": (lambda: edit("release.txt", "c" * 64, "e" * 64), "is wrong"),
+            "the commit changed afterwards": (lambda: edit("release.txt", "commit ", "commit 0"), "is wrong"),
+            "the tag moved to other files": (moved_tag, "not the signed ones"),
+            "an older release under a newer name": (lambda: [shutil.copy(p, release()) for p in (self.s / "releases/v0.2.1").iterdir()], "not this release"),
+            "another connector's release": (lambda: self.publish("v0.2.2", "c", name="open-mcp-other"), "not this release"),
+            "another repository's image": (lambda: self.publish("v0.2.2", "c", repository="evil/" + NAME), "not this release"),
+        }
+
+    def test_what_is_not_signed_is_refused_and_the_version_before_goes_on(self):
+        for label in self.bad_releases_names():
+            with self.subTest(label):
+                self.tree()
+                spoil, why = self.bad_releases()[label]
+                spoil()
+                (self.home / "notify").write_text('#!/bin/sh\necho "$1" >>told\n')
+                (self.home / "notify").chmod(0o755)
+                run = self.run_()
+                self.assertEqual(run.returncode, 1, run.stdout)
+                self.is_on("v0.2.1", "a")
+                last = (self.home / "update.log").read_text().splitlines()[-1]
+                self.assertIn(why, last)
+                self.assertIn("Nothing was changed", last)
+                self.assertIn(why, (self.home / "told").read_text())
+                self.assertFalse([step for step in self.steps() if step.startswith("docker")])
+                if label != "the tag moved to other files":
+                    self.assertFalse([step for step in self.steps() if " fetch " in step])
+
+    def bad_releases_names(self):
+        self.tree()
+        return list(self.bad_releases())
+
+    def test_a_first_install_takes_only_a_signed_release(self):
+        for label in self.bad_releases_names():
+            with self.subTest(label):
+                self.tree(installed=False)
+                self.latest("v0.2.2")
+                self.bad_releases()[label][0]()
+                self.assertEqual(self.run_().returncode, 1)
+                self.assertFalse((self.s / "image").exists())
+                self.assertFalse((self.home / ".installed").exists())
+
+    def test_a_signed_release_may_bring_the_next_key(self):
+        self.tree()
+        source = self.s / f"x/{NAME}"
+        (source / "release-key").write_text(self.key("next"))
+        self.git("commit", "-qam", "v0.2.4")
+        self.git("tag", "v0.2.4")
+        self.publish("v0.2.4", "c")
+        self.latest("v0.2.4")
+        self.run_()
+        self.assertIn("Updated", (self.home / "update.log").read_text().splitlines()[-1])
+        (source / "MARK").write_text("v0.2.5")
+        self.git("commit", "-qam", "v0.2.5")
+        self.git("tag", "v0.2.5")
+        self.publish("v0.2.5", "d")
+        self.latest("v0.2.5")
+        self.assertEqual(self.run_().returncode, 1)           # the old key is over
+        self.publish("v0.2.5", "d", key="next")
+        self.run_()
+        self.is_on("v0.2.5", "d")
 
     def test_a_kill_anywhere_in_a_good_update_still_ends_on_the_new_release(self):
         def then():

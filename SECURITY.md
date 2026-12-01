@@ -19,7 +19,8 @@ Please report security problems **privately** to **contact@etlyon.com**, not in 
 
 ## What to know before you run it
 
-- **Updates run code.** `./update.sh` takes the image the release names by its digest, so a tag that moves changes nothing. A release is not signed: whoever can publish one can change what runs on your server. If you want to read it first, leave the weekly check off.
+- **Updates run code, and only signed code.** Each release carries `release.txt` (this connector, the release, the commit of its files, the digest of its image) and a signature of it. `./update.sh` checks that signature with the key in the file `release-key` on your server, and takes exactly that commit and that image. No signature, a wrong one, or files that are not the signed ones: nothing is changed, what runs goes on, and the reason is in `update.log`. The signing key is not on GitHub, so whoever takes over the GitHub account can neither update your server nor put an older release back. Before a release is signed, its image is built a second time elsewhere and compared file by file.
+- **What the signature does not protect.** A stolen signing key. A fault in code we signed ourselves: the review is what checks the code. Your first install: it trusts the key in the files you cloned, so a GitHub account already taken over at that moment could give you another key. Somebody who can only keep new releases from reaching you. If you want to read a release first, leave the weekly check off.
 - Files are untrusted data, not instructions. A model that read hostile text can still ask for an ordinary change that can be undone; scopes and the per-account policy narrow what it may change.
 - Rate limits are counted in one process. A second worker does not share them.
 - A hostile document can cost its full time and memory limit once per call.

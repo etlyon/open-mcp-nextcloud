@@ -39,12 +39,31 @@ class PublicationDocsTests(unittest.TestCase):
     def test_update_takes_an_image_by_digest_and_publishes_one_port(self):
         update = (ROOT / "update.sh").read_text()
         self.assertIn("@sha256:[0-9a-f]{64}", update)
+        self.assertIn("ssh-keygen -Y verify -f release-key ", update)
+        self.assertRegex((ROOT / "release-key").read_text(), r'^release namespaces="open-mcp-release" ssh-ed25519 [A-Za-z0-9+/=]+\n$')
         compose = (ROOT / "compose.yaml").read_text()
         self.assertEqual(re.findall(r'- "([0-9.:]+)"$', compose, re.M)[1:], ["443:443"])
         # Both have a fixed address: with only one fixed, the other can take it first and the start fails.
         self.assertEqual([int(n) for n in re.findall(r"ipv4_address: .*\.(\d+)$", compose, re.M)], [3, 2])
         port = re.search(r'"127\.0\.0\.1:(\d+):8000"', compose).group(1)
         self.assertIn(f"\nPORT={port}\n", update)
+
+    def test_the_key_of_the_readme_is_the_key_updates_are_checked_with(self):
+        key = (ROOT / "release-key").read_text().split(" ", 2)[2].strip()
+        self.assertIn(f"`{key}`", (ROOT / "README.md").read_text())
+
+    def test_everything_the_image_installs_is_locked_by_hash(self):
+        installs = re.findall(r"pip install ([^&\n]+)", (ROOT / "Dockerfile").read_text())
+        self.assertEqual(len(installs), 3)
+        for options in installs:
+            self.assertRegex(options, r"--require-hashes --no-deps -r \w+\.lock|--no-deps --no-build-isolation \.")
+        self.assertRegex((ROOT / "build.lock").read_text(), r"\nsetuptools==[0-9.]+ --hash=sha256:[0-9a-f]{64}\n$")
+
+    def test_base_images_are_taken_by_digest(self):
+        for name, start in (("Dockerfile", r"FROM (\S+)"), ("compose.yaml", r"image: (caddy\S*)")):
+            found = re.findall(start, (ROOT / name).read_text())
+            self.assertEqual(len(found), 1)
+            self.assertRegex(found[0], r"@sha256:[0-9a-f]{64}$")
 
     def test_assistant_steps_link_official_sources(self):
         guide = (ROOT / "docs" / "assistants.md").read_text()

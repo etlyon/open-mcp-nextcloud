@@ -5,7 +5,8 @@
 #   ./update.sh --weekly      do that every week (needs root: it adds one systemd timer)
 #   ./update.sh --no-weekly   stop doing that
 #
-# The image is taken by its digest, the one the release itself names, never by a tag that can move.
+# A release is signed. Its release.txt names the connector, the release, the commit of its files and the digest of its
+# image; release.txt.sig signs that with the key of the file release-key. Nothing is taken that the signature does not name.
 # A message for the owner goes to update.log, and to the program ./notify if there is one.
 set -eu
 APP=nextcloud
@@ -91,6 +92,24 @@ empty_data() {
   docker compose run --rm --no-deps -T --entrypoint sh connector -c 'find /data -mindepth 1 -delete'
 }
 
+# Leaves .release.txt behind only when the key of this folder signed it for this connector and this release.
+signed() {
+  rm -f .release.txt .release.txt.sig
+  command -v ssh-keygen >/dev/null || { tell "ssh-keygen is missing (it comes with OpenSSH). Nothing was changed."; exit 1; }
+  for file in release.txt release.txt.sig; do
+    curl -fsSL -m 60 --max-filesize 65536 -o ".$file" "$releases/download/$1/$file" || { tell "Release $1 has no signature that can be read ($file). Nothing was changed."; exit 1; }
+  done
+  ssh-keygen -Y verify -f release-key -I release -n open-mcp-release -s .release.txt.sig <.release.txt >/dev/null 2>&1 || { tell "The signature of release $1 is wrong. Nothing was changed."; exit 1; }
+  repository=$(echo "$origin" | awk -F/ '{print tolower($(NF-1) "/" $NF)}')
+  case $origin in https://github.com/*) registry='ghcr\.io' ;; *) registry='[a-z0-9.:-]+' ;; esac
+  if [ "$(wc -l <.release.txt)" -ne 3 ] || [ "$(sed -n 1p .release.txt)" != "$NAME $1" ] ||
+    ! sed -n 2p .release.txt | grep -Eqx 'commit [0-9a-f]{40}' ||
+    ! sed -n 3p .release.txt | grep -Eqx "image $registry/$repository@sha256:[0-9a-f]{64}"; then
+    tell "What release $1 signs is not this release of this connector. Nothing was changed."
+    exit 1
+  fi
+}
+
 update() {
   [ -f connector.toml ] || { echo "First copy config.example.toml to connector.toml and set public_url."; exit 1; }
   if [ -e before-update/running ] && [ "$(cat before-update/running)" != "$(installed)" ]; then
@@ -117,18 +136,18 @@ update() {
     say "$tag failed its check before: waiting for the next release (to try it again: rm .failed)."
     return
   fi
-  image=$(curl -fsSL -m 60 "$releases/download/$tag/image.txt") || { tell "Release $tag names no image."; exit 1; }
-  repository=$(echo "$origin" | awk -F/ '{print tolower($(NF-1) "/" $NF)}')
-  case $origin in https://github.com/*) registry='ghcr\.io' ;; *) registry='[a-z0-9.:-]+' ;; esac
-  if [ "$(echo "$image" | wc -l)" -ne 1 ] || ! echo "$image" | grep -Eqx "$registry/$repository@sha256:[0-9a-f]{64}"; then
-    tell "Release $tag names an image that is not its own. Nothing was changed."
+  signed "$tag"
+  image=$(sed -n 's/^image //p' .release.txt)
+  commit=$(sed -n 's/^commit //p' .release.txt)
+  git_ fetch -q --no-tags origin "refs/tags/$tag" || { tell "The files of $tag cannot be fetched. Nothing was changed."; exit 1; }
+  if [ "$(git_ rev-parse 'FETCH_HEAD^{commit}')" != "$commit" ]; then
+    tell "The files of $tag are not the signed ones. Nothing was changed."
     exit 1
   fi
-  git_ fetch -q --tags origin || { tell "The files of $tag cannot be fetched. Nothing was changed."; exit 1; }
   docker pull -q "$image" >/dev/null || { tell "The image of $tag cannot be fetched. Nothing was changed."; exit 1; }
 
   if [ "$now" = none ]; then
-    git_ checkout -q "$tag" || { tell "The files of $tag cannot be put in place."; exit 1; }
+    git_ checkout -q "$commit" || { tell "The files of $tag cannot be put in place."; exit 1; }
     set_env IMAGE "$image"
     if start && works; then
       set_installed "$tag"
@@ -155,7 +174,7 @@ update() {
   fi
   sync
   echo "$tag" >before-update/running
-  if git_ checkout -q "$tag" && set_env IMAGE "$image" && start && works; then
+  if git_ checkout -q "$commit" && set_env IMAGE "$image" && start && works; then
     set_installed "$tag"
     end
     rm -f .failed
