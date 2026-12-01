@@ -17,10 +17,11 @@ a native app's loopback address (``http://localhost`` / ``127.0.0.1`` /
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import httpx
 
@@ -31,6 +32,14 @@ from open_connectors.store import Store
 CIMD_TTL = 60 * 60
 CIMD_MAX_BYTES = 16 * 1024
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]", "::1")
+
+
+# Only what a web address may hold (RFC 3986), and a host that is a plain name or an IPv6 address: a browser and
+# urlsplit must never read two different hosts in one address.
+_ADDRESS = re.compile(r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()+,;=%]+")
+_HOST = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?")
+_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*")
+NAME_LENGTH = 40
 
 
 class ClientError(Exception):
@@ -51,19 +60,60 @@ class ClientInfo:
     secret_hash: str | None = None
 
 
+def _plain(uri: str) -> SplitResult | None:
+    """The parts of an address that can be read in one way only, or None."""
+    if not _ADDRESS.fullmatch(uri) or not uri.partition(":")[2]:
+        return None
+    try:
+        parts = urlsplit(uri)
+        parts.port
+    except ValueError:
+        return None
+    if not _SCHEME.fullmatch(uri.partition(":")[0].lower()):
+        return None
+    if parts.scheme in ("http", "https") and not (uri.partition(":")[2].startswith("//") and _HOST.fullmatch(parts.netloc)):
+        return None
+    if "@" in parts.netloc:
+        return None
+    return parts
+
+
 def is_loopback(uri: str) -> bool:
-    parts = urlsplit(uri)
-    return parts.scheme == "http" and (parts.hostname or "") in LOOPBACK_HOSTS
+    parts = _plain(uri)
+    return parts is not None and parts.scheme == "http" and (parts.hostname or "") in LOOPBACK_HOSTS
 
 
 def _same_loopback(a: str, b: str) -> bool:
+    if not (is_loopback(a) and is_loopback(b)):
+        return False
     pa, pb = urlsplit(a), urlsplit(b)
-    return (is_loopback(a) and is_loopback(b) and pa.hostname == pb.hostname
-            and pa.path == pb.path and pa.query == pb.query)
+    return pa.hostname == pb.hostname and pa.path == pb.path and pa.query == pb.query
+
+
+def return_name(uri: str) -> str:
+    """What decides who gets the code, for the page: the host of a web address, else the scheme."""
+    parts = _plain(uri)
+    if parts is None:
+        return "?"
+    return parts.netloc.lower() if parts.scheme in ("http", "https") else f"{parts.scheme}:"
+
+
+def csp_source(uri: str) -> str:
+    """The same, as a source of a Content-Security-Policy."""
+    parts = _plain(uri)
+    if parts is None:
+        return ""
+    return f"{parts.scheme}://{parts.netloc.lower()}" if parts.scheme in ("http", "https") else f"{parts.scheme}:"
+
+
+def plain_name(value: object) -> str:
+    """An assistant's self-chosen name: short, printable, and without the quotation marks the page puts around it."""
+    name = "".join(ch for ch in str(value or "")[:400] if ch.isprintable() and ch not in "\"“”„«»")
+    return name.strip()[:NAME_LENGTH].strip()
 
 
 def redirect_allowed(client: ClientInfo, redirect_uri: str) -> bool:
-    if not redirect_uri or "#" in redirect_uri:
+    if "#" in redirect_uri or _plain(redirect_uri) is None:
         return False
     for registered in client.redirect_uris:
         if redirect_uri == registered:
@@ -73,9 +123,14 @@ def redirect_allowed(client: ClientInfo, redirect_uri: str) -> bool:
     return False
 
 
+def application_type_of(uris: list[str]) -> str:
+    """The type of a registration that does not say it: native when every address is one only a local app can have."""
+    return "native" if uris and all(_redirect_kind(uri) == "native" for uri in uris) else "web"
+
+
 def validate_redirect_uri(uri: str, application_type: str) -> str:
-    parts = urlsplit(uri)
-    if not parts.scheme or "*" in uri or parts.fragment or parts.username or parts.password:
+    parts = _plain(uri)
+    if parts is None or not parts.scheme or "*" in uri or "#" in uri:
         raise ClientError("invalid_redirect_uri", "redirect URIs must be exact, without wildcard, fragment or user info")
     if parts.scheme == "https" and parts.hostname:
         return uri
@@ -88,8 +143,8 @@ def validate_redirect_uri(uri: str, application_type: str) -> str:
 
 def _redirect_kind(uri: str) -> str:
     """``web`` for an exact https URI, ``native`` for loopback http or a private-use scheme."""
-    parts = urlsplit(uri)
-    if not parts.scheme or "*" in uri or parts.fragment or parts.username or parts.password:
+    parts = _plain(uri)
+    if parts is None or not parts.scheme or "*" in uri or "#" in uri:
         raise ClientError("invalid_redirect_uri", "redirect URIs must be exact, without wildcard, fragment or user info")
     if parts.scheme == "https" and parts.hostname:
         return "web"
@@ -142,8 +197,8 @@ def _auth_methods(doc: dict[str, Any]) -> list[str]:
 
 
 def is_cimd_client_id(client_id: str) -> bool:
-    parts = urlsplit(client_id)
-    return parts.scheme == "https" and bool(parts.hostname) and parts.path not in ("", "/")
+    parts = _plain(client_id)
+    return parts is not None and parts.scheme == "https" and parts.path not in ("", "/") and "#" not in client_id
 
 
 async def _fetch_cimd(client_id: str, settings: Settings) -> dict[str, Any]:
@@ -185,7 +240,7 @@ async def load_client(client_id: str, store: Store, settings: Settings) -> Clien
             raise ClientError("invalid_client", "the client metadata document has no redirect URIs")
         checked, app_type = cimd_client_redirects(list(uris))
         return ClientInfo(client_id=client_id, kind="cimd", redirect_uris=checked,
-                          client_name=str(doc.get("client_name") or urlsplit(client_id).hostname),
+                          client_name=plain_name(doc.get("client_name")) or str(urlsplit(client_id).hostname),
                           application_type=app_type, auth_method="none")
     cached = store.get_client(client_id)
     if not cached or cached[0] != "dcr":

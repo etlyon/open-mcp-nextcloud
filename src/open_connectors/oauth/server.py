@@ -109,15 +109,14 @@ def _b64url_sha256(value: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(value.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
-def _with_params(uri: str, params: dict[str, str]) -> str:
+def _with_params(uri: str, params: dict[str, str | None]) -> str:
     parts = urlsplit(uri)
     query = parse_qsl(parts.query, keep_blank_values=True) + [(k, v) for k, v in params.items() if v is not None]
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
 
 def _origin(uri: str) -> str:
-    parts = urlsplit(uri)
-    return f"{parts.scheme}://{parts.netloc}"
+    return client_registry.csp_source(uri)
 
 
 class _Granted:
@@ -215,17 +214,17 @@ class AuthServer:
             return JSONResponse({"error": "temporarily_unavailable"}, status_code=429)
         try:
             body = await request.json()
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return self._reg_error("invalid_client_metadata", "body must be JSON")
         if not isinstance(body, dict):
             return self._reg_error("invalid_client_metadata", "body must be a JSON object")
-        app_type = str(body.get("application_type") or "web")
-        if app_type not in ("web", "native"):
-            return self._reg_error("invalid_client_metadata", "application_type must be web or native")
         uris = body.get("redirect_uris")
         if not isinstance(uris, list) or not uris or len(uris) > 10 or not all(isinstance(u, str) and len(u) < 2000 for u in uris):
             return self._reg_error("invalid_redirect_uri", "redirect_uris must be a list of URIs")
         try:
+            app_type = str(body.get("application_type") or client_registry.application_type_of(uris))
+            if app_type not in ("web", "native"):
+                return self._reg_error("invalid_client_metadata", "application_type must be web or native")
             uris = [client_registry.validate_redirect_uri(u, app_type) for u in uris]
         except client_registry.ClientError as exc:
             return self._reg_error(exc.code, exc.description)
@@ -237,12 +236,12 @@ class AuthServer:
         if method not in ("none", "client_secret_post", "client_secret_basic"):
             return self._reg_error("invalid_client_metadata", "unsupported token_endpoint_auth_method")
         grants = body.get("grant_types") or ["authorization_code"]
-        if not isinstance(grants, list) or not set(grants) <= {"authorization_code", "refresh_token"}:
+        if not isinstance(grants, list) or not all(g in ("authorization_code", "refresh_token") for g in grants):
             return self._reg_error("invalid_client_metadata", "unsupported grant_types")
         responses = body.get("response_types") or ["code"]
         if responses != ["code"]:
             return self._reg_error("invalid_client_metadata", "response_types must be [\"code\"]")
-        name = "".join(ch for ch in str(body.get("client_name") or "")[:80] if ch.isprintable()).strip()
+        name = client_registry.plain_name(body.get("client_name"))
         client_id = "dcr-" + secrets.token_urlsafe(18)
         secret = secrets.token_urlsafe(32) if method != "none" else None
         meta = {"redirect_uris": uris, "client_name": name, "application_type": app_type,
@@ -269,7 +268,7 @@ class AuthServer:
         return (f"default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self'; font-src 'self'; "
                 f"form-action {form}; frame-ancestors 'none'; base-uri 'none'")
 
-    def _client_redirect(self, uri: str, params: dict[str, str]) -> Response:
+    def _client_redirect(self, uri: str, params: dict[str, str | None]) -> Response:
         return RedirectResponse(_with_params(uri, {**params, "iss": self.s.issuer}), status_code=303,
                                 headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
@@ -288,21 +287,27 @@ class AuthServer:
             redirect_uri = client.redirect_uris[0]
         if not client_registry.redirect_allowed(client, redirect_uri):
             return self._error_page(request, "bad_request")
-        # From here on, errors go back to the assistant (with state and iss).
-        state = q.get("state", "")
+        # From here on, errors go back to the assistant (with state and iss), if it is one we know: a stranger's
+        # registration must not make this address send people on to a place of its choice.
+        state = q.get("state")
         assistant = client_registry.known_assistant(self.s, client, redirect_uri)
         if assistant is None and not self.s.other_assistants:
             return self._error_page(request, "not_allowed", 403)
+
+        def refuse(error: str, description: str | None = None) -> Response:
+            if assistant is None:
+                return self._error_page(request, "bad_request")
+            return self._client_redirect(redirect_uri, {"error": error, "error_description": description, "state": state})
+
         if q.get("response_type") != "code":
-            return self._client_redirect(redirect_uri, {"error": "unsupported_response_type", "state": state})
+            return refuse("unsupported_response_type")
         challenge, method = q.get("code_challenge", ""), q.get("code_challenge_method", "")
         if not challenge or method != "S256" or not (43 <= len(challenge) <= 128):
-            return self._client_redirect(redirect_uri, {"error": "invalid_request",
-                                                        "error_description": "PKCE S256 is required", "state": state})
+            return refuse("invalid_request", "PKCE S256 is required")
         resource = q.get("resource") or f"{self.s.public_url}/mcp"
         valid, fixed_host = self.parse_resource(resource)
         if not valid:
-            return self._client_redirect(redirect_uri, {"error": "invalid_target", "state": state})
+            return refuse("invalid_target")
         if self.store.count_open_flows() >= self.s.max_open_flows:
             return self._error_page(request, "busy", 503)
         cookie_key = secrets.token_urlsafe(32)
@@ -311,7 +316,7 @@ class AuthServer:
             "resource": resource, "scope": narrow_scope(q.get("scope", "")), "fixed_host": fixed_host,
             "verified_name": assistant.name if assistant else None, "claimed_name": client.client_name,
             "document_host": (urlsplit(client.client_id).hostname or "").lower() if client.kind == "cimd" else "",
-            "return_host": urlsplit(redirect_uri).netloc or redirect_uri.split(":", 1)[0],
+            "return_host": client_registry.return_name(redirect_uri),
             "csrf": secrets.token_urlsafe(24), "cookie_check": digest(cookie_key), "step": "server", "attempts": 0,
         }
         if self._no_address():
