@@ -610,6 +610,26 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertIn("owned by root", run.stdout)
 
+    def test_a_stop_allows_an_in_flight_write_to_finish(self):
+        compose = (ROOT / "compose.yaml").read_text()
+        with self.subTest(path="compose service"):
+            self.assertIn("stop_grace_period: 300s", compose)
+
+        self.tree("b")
+        self.run_()
+        update_stops = [step for step in self.steps() if step.startswith("docker compose stop")]
+        with self.subTest(path="update"):
+            self.assertTrue(update_stops)
+            self.assertTrue(all(" -t 300" in step for step in update_stops), update_stops)
+
+        self.tree("b", installed=False)
+        self.latest("v0.2.2")
+        self.run_()
+        install_stops = [step for step in self.steps() if step.startswith("docker compose stop")]
+        with self.subTest(path="first install"):
+            self.assertTrue(install_stops)
+            self.assertTrue(all(" -t 300" in step for step in install_stops), install_stops)
+
     def test_by_hand_install_uses_a_root_owned_control_folder(self):
         readme = (ROOT / "README.md").read_text()
         self.assertRegex(readme, rf"sudo git clone https://github\.com/[^/]+/{NAME} /opt/{NAME}")

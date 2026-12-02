@@ -5,6 +5,7 @@ services:
     image: ${IMAGE:-open-mcp-nextcloud:local}
     command: ["--config", "/config/connector.toml", "--forwarded-allow-ips", "${SUBNET:-172.31.120}.2,${SUBNET6:-fd00:31:120}::2"]
     restart: unless-stopped
+    stop_grace_period: 300s
     mem_limit: 512m
     pids_limit: 128
     logging:

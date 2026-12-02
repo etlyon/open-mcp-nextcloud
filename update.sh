@@ -117,7 +117,7 @@ reload_proxy_between() {
 }
 
 stop_connector() {
-  docker compose stop connector || return
+  docker compose stop -t 300 connector || return
   connector_stopped=1
 }
 
@@ -273,7 +273,7 @@ update() {
       say "Installed $tag."
       return
     fi
-    if docker compose stop; then connector_stopped=1; fi
+    if docker compose stop -t 300; then connector_stopped=1; fi
     tell "$tag was installed but does not answer. It is stopped. See: docker compose logs"
     exit 1
   fi
