@@ -55,9 +55,26 @@ esac
 """
 CURL = r"""#!/bin/sh
 export PATH=$REAL
-for url; do :; done
+local_without_proxy=
+previous=
+for arg do
+  [ "$previous" != --noproxy ] || [ "$arg" != '*' ] || local_without_proxy=yes
+  previous=$arg; url=$arg
+done
+if [ -f "$S/require-no-proxy" ]; then
+  case "$*" in
+    *127.0.0.1*) [ "$local_without_proxy" = yes ] || exit 5 ;;
+  esac
+fi
 case "$*" in
-  *"-X POST"*) url=$4 ; printf 401 ;;
+  *"-X POST"*)
+    if [ -f "$S/slow-local-answer" ]; then
+      n=0; [ ! -f "$S/local-answers" ] || read -r n <"$S/local-answers"
+      n=$((n + 1)); printf '%s\n' "$n" >"$S/local-answers"
+      [ "$n" -gt 1 ] && printf 401 || printf 503
+    else
+      printf 401
+    fi ;;
   */healthz*) [ "$(cat "$S/state")" = running ] && [ "$(cat "$S/image")" != b ] && printf '{"status":"ok","app":"%s"}' "$APP" ;;
   */latest*) printf 'http://x/releases/tag/%s' "$(cat "$S/latest")" ;;
   */download/*) while [ "$1" != -o ]; do shift; done; cp "$S/releases/${url##*/download/}" "$2" ;;
@@ -406,6 +423,26 @@ class UpdateTests(unittest.TestCase):
 
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertEqual((self.home / ".failed").read_text().strip(), "v0.2.2")
+
+    def test_a_slow_local_answer_is_asked_again_before_the_release_is_held(self):
+        self.tree()
+        (self.s / "slow-local-answer").touch()
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.is_on("v0.2.2", "c", run.stdout + run.stderr)
+        self.assertEqual((self.s / "local-answers").read_text().strip(), "2")
+        self.assertFalse((self.home / ".failed").exists())
+
+    def test_local_connector_checks_ignore_the_owners_proxy(self):
+        self.tree()
+        (self.s / "require-no-proxy").touch()
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.is_on("v0.2.2", "c", run.stdout + run.stderr)
 
     def test_a_kill_before_anything_changed_does_not_leave_it_stopped(self):
         stop = self.step_of("docker compose stop", "c")

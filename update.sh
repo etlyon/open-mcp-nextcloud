@@ -85,9 +85,9 @@ set_env() {
 works() {
   n=0
   while [ $n -lt 45 ]; do
-    if [ "$(curl -s -m 5 "http://127.0.0.1:$PORT/healthz" || true)" = "{\"status\":\"ok\",\"app\":\"$APP\"}" ]; then
-      [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" || true)" = 401 ]
-      return
+    if [ "$(curl --noproxy '*' -s -m 5 "http://127.0.0.1:$PORT/healthz" || true)" = "{\"status\":\"ok\",\"app\":\"$APP\"}" ] &&
+       [ "$(curl --noproxy '*' -s -m 10 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" || true)" = 401 ]; then
+      return 0
     fi
     n=$((n + 1))
     sleep 2
