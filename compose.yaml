@@ -3,7 +3,7 @@ name: open-mcp-nextcloud
 services:
   connector:
     image: ${IMAGE:-open-mcp-nextcloud:local}
-    command: ["--config", "/config/connector.toml", "--forwarded-allow-ips", "${SUBNET:-172.31.120}.1,${SUBNET:-172.31.120}.2"]
+    command: ["--config", "/config/connector.toml", "--forwarded-allow-ips", "${SUBNET:-172.31.120}.2,${SUBNET6:-fd00:31:120}::2"]
     restart: unless-stopped
     mem_limit: 512m
     pids_limit: 128
@@ -23,6 +23,7 @@ services:
     networks:
       default:
         ipv4_address: ${SUBNET:-172.31.120}.3
+        ipv6_address: ${SUBNET6:-fd00:31:120}::3
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777,nosuid,nodev,noexec
@@ -53,6 +54,7 @@ services:
     networks:
       default:
         ipv4_address: ${SUBNET:-172.31.120}.2
+        ipv6_address: ${SUBNET6:-fd00:31:120}::2
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -63,10 +65,13 @@ services:
 # A fixed network, so that the connector trusts exactly this proxy and counts each visitor separately.
 networks:
   default:
+    enable_ipv6: true
     ipam:
       config:
         - subnet: ${SUBNET:-172.31.120}.0/24
           gateway: ${SUBNET:-172.31.120}.1
+        - subnet: ${SUBNET6:-fd00:31:120}::/64
+          gateway: ${SUBNET6:-fd00:31:120}::1
 
 volumes:
   connector-data:

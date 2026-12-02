@@ -90,7 +90,7 @@ class _SlowBodyTransport(httpx.AsyncBaseTransport):
 class SharedSecurity(unittest.IsolatedAsyncioTestCase):
     async def test_revoke_uses_the_token_endpoint_rate_limit(self):
         limiter = Mock()
-        limiter.allow.return_value = False
+        limiter.reserve.return_value = None
         server = object.__new__(AuthServer)
         server.limits = limiter
         request = Request({
@@ -102,7 +102,8 @@ class SharedSecurity(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 429)
         self.assertEqual(response.body, b'{"error":"slow_down"}')
-        limiter.allow.assert_called_once_with("revoke", "203.0.113.7", 120, 60)
+        self.assertEqual(response.headers["retry-after"], "60")
+        limiter.reserve.assert_called_once_with("revoke", "203.0.113.7", 120, 60)
 
     def test_cimd_host_matches_exactly(self):
         settings = _settings()

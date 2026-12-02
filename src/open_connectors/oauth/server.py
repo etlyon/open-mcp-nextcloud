@@ -20,11 +20,12 @@ import base64
 import contextvars
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import secrets
 import time
-from collections import defaultdict, deque
+from collections import deque
 from functools import wraps
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
@@ -140,25 +141,77 @@ class RateLimiter:
     One process only: a second worker or another machine does not share the counts.
     """
 
-    def __init__(self) -> None:
-        self._hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+    def __init__(self, max_keys: int = 10_000) -> None:
+        self.max_keys = max_keys
+        self._hits: dict[tuple[str, str], deque[tuple[float, object]]] = {}
+        self._windows: dict[tuple[str, str], float] = {}
+        self._calls = 0
+
+    def reserve(self, bucket: str, key: str, limit: int, window: float) -> object | None:
+        now = time.monotonic()
+        self._calls += 1
+        if self._calls % 256 == 0:
+            self.sweep(now)
+        name = (bucket, key)
+        self._prune(name, now, window)
+        if name not in self._hits:
+            if len(self._hits) >= self.max_keys:
+                self.sweep(now)
+            if len(self._hits) >= self.max_keys:
+                return None
+            self._hits[name] = deque()
+            self._windows[name] = window
+        q = self._hits[name]
+        if len(q) >= limit:
+            return None
+        reservation = object()
+        q.append((now, reservation))
+        return reservation
 
     def allow(self, bucket: str, key: str, limit: int, window: float) -> bool:
-        now = time.monotonic()
-        q = self._hits[(bucket, key)]
-        while q and now - q[0] > window:
+        return self.reserve(bucket, key, limit, window) is not None
+
+    def release(self, bucket: str, key: str, reservation: object) -> None:
+        name = (bucket, key)
+        q = self._hits.get(name)
+        if q is None:
+            return
+        for hit in q:
+            if hit[1] is reservation:
+                q.remove(hit)
+                break
+        if not q:
+            self._hits.pop(name, None)
+            self._windows.pop(name, None)
+
+    def _prune(self, name: tuple[str, str], now: float, window: float) -> None:
+        q = self._hits.get(name)
+        if q is None:
+            return
+        while q and now - q[0][0] > window:
             q.popleft()
-        if len(q) >= limit:
-            return False
-        q.append(now)
-        return True
+        if not q:
+            self._hits.pop(name, None)
+            self._windows.pop(name, None)
+
+    def sweep(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        for name in list(self._hits):
+            self._prune(name, now, self._windows[name])
 
 
 def client_ip(request: Request) -> str:
     # Never read X-Forwarded-For here: its first entry is whatever the visitor sent (most proxies
     # append). The server's proxy-header handling (--forwarded-allow-ips) has already replaced
     # request.client with the last address before the trusted proxies, which is the visitor.
-    return (request.client.host if request.client else "") or "-"
+    address = (request.client.host if request.client else "") or "-"
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if parsed.version == 6:
+        return str(ipaddress.ip_network((parsed, 64), strict=False))
+    return str(parsed)
 
 
 def _b64url_sha256(value: str) -> str:
@@ -275,8 +328,10 @@ class AuthServer:
     # ------------------------------------------------------------------ registration (RFC 7591)
     async def register(self, request: Request) -> Response:
         ip = client_ip(request)
-        if not self.limits.allow("register", ip, 20, 3600) or self.store.count_clients_since(time.time() - 86400) > 5000:
-            return JSONResponse({"error": "temporarily_unavailable"}, status_code=429)
+        reservation = self.limits.reserve("register", ip, 20, 3600)
+        if reservation is None:
+            return JSONResponse({"error": "temporarily_unavailable"}, status_code=429,
+                                headers={"Retry-After": "3600"})
         try:
             raw_body = await _request_body(request, "application/json")
             body = json.loads(raw_body.decode("utf-8"))
@@ -317,10 +372,13 @@ class AuthServer:
         try:
             self.store.save_client(client_id, "dcr", meta, digest(secret) if secret else None)
         except StoreError:
-            return self._reg_error("temporarily_unavailable", "client storage is full", 429)
+            answer = self._reg_error("temporarily_unavailable", "client storage is full", 429)
+            answer.headers["Retry-After"] = "1200"
+            return answer
         out = {"client_id": client_id, "client_id_issued_at": int(time.time()), **meta}
         if secret:
             out.update(client_secret=secret, client_secret_expires_at=0)
+        self.limits.release("register", ip, reservation)
         return JSONResponse(out, status_code=201, headers={"Cache-Control": "no-store"})
 
     @staticmethod
@@ -346,8 +404,11 @@ class AuthServer:
     async def authorize(self, request: Request) -> Response:
         q = request.query_params
         ip = client_ip(request)
-        if not self.limits.allow("authorize", ip, 60, 3600):
-            return self._error_page(request, "too_many", 429)
+        reservation = self.limits.reserve("authorize", ip, 60, 3600)
+        if reservation is None:
+            answer = self._error_page(request, "too_many", 429)
+            answer.headers["Retry-After"] = "3600"
+            return answer
         client_id = q.get("client_id", "")
         redirect_uri = q.get("redirect_uri", "")
         if (not self.s.other_assistants and client_registry.is_cimd_client_id(client_id)
@@ -382,8 +443,6 @@ class AuthServer:
         valid, fixed_host = self.parse_resource(resource)
         if not valid:
             return refuse("invalid_target")
-        if self.store.count_open_flows() >= self.s.max_open_flows:
-            return self._error_page(request, "busy", 503)
         cookie_key = secrets.token_urlsafe(32)
         flow = {
             "client_id": client.client_id, "redirect_uri": redirect_uri, "state": state, "code_challenge": challenge,
@@ -396,7 +455,11 @@ class AuthServer:
         if self._no_address():
             # No server to pick: the sign-in starts at the key step, on the app's one server.
             flow.update(step="key", server_url=self.app.SERVER_URL, server_host=urlsplit(self.app.SERVER_URL).hostname or "")
-        flow_id = self.store.new_flow(flow)
+        try:
+            flow_id = self.store.new_flow(flow, max_open_flows=self.s.max_open_flows)
+        except StoreError:
+            return self._error_page(request, "busy", 503)
+        self.limits.release("authorize", ip, reservation)
         response = RedirectResponse(f"/connect/{flow_id}", status_code=302, headers={"Cache-Control": "no-store"})
         response.set_cookie(self._cookie_name(flow_id), cookie_key, max_age=20 * 60, path="/", secure=True,
                             httponly=True, samesite="lax")
@@ -413,6 +476,8 @@ class AuthServer:
         cookie_key = request.cookies.get(self._cookie_name(flow_id), "")
         if not flow or not cookie_key or not hmac.compare_digest(flow.get("cookie_check", ""), digest(cookie_key)):
             return self._error_page(request, "expired", 400)
+        self.store.touch_flow(flow_id)
+        flow["_touched"] = True
         return flow_id, flow, cookie_key
 
     async def _checked_post(self, request: Request) -> tuple[str, dict[str, Any], str, Any] | Response:
@@ -516,9 +581,9 @@ class AuthServer:
                 # No more login flows for this sign-in: the paste fallback stays open, with the reason.
                 flow["paste"] = True
                 self.store.update_flow(flow_id, flow)
-                return self._render(request, flow_id, flow, error="login_limit", status=429)
-            if not self.limits.allow("login-start", client_ip(request), 30, 600):
-                return self._failed(request, flow_id, flow, "busy", status=429)
+                answer = self._render(request, flow_id, flow, error="login_limit", status=429)
+                answer.headers["Retry-After"] = "600"
+                return answer
             try:
                 started = await self.app.start_login(flow["server_url"], denied_hosts=self._denied)
             except (net.AddressError, self.app.CheckError) as exc:
@@ -637,8 +702,12 @@ class AuthServer:
         flow_id, flow, _, form = checked
         if flow["step"] != "server" or self._no_address():
             return RedirectResponse(f"/connect/{flow_id}", status_code=303)
-        if not self.limits.allow("probe", client_ip(request), 30, 600):
-            return self._render(request, flow_id, flow, error="too_many", status=429)
+        flow["address_attempts"] = int(flow.get("address_attempts", 0)) + 1
+        self.store.update_flow(flow_id, flow)
+        if flow["address_attempts"] > 30:
+            answer = self._render(request, flow_id, flow, error="too_many", status=429)
+            answer.headers["Retry-After"] = "600"
+            return answer
         return await self._check_server(request, flow_id, flow, str(form.get("address", ""))[:300])
 
     async def _check_server(self, request: Request, flow_id: str, flow: dict[str, Any], typed: str) -> Response:
@@ -676,9 +745,11 @@ class AuthServer:
         if flow["step"] != "key":
             return RedirectResponse(f"/connect/{flow_id}", status_code=303)
         flow["attempts"] = int(flow.get("attempts", 0)) + 1
-        if flow["attempts"] > MAX_KEY_ATTEMPTS or not self.limits.allow("key", client_ip(request), 20, 600):
+        if flow["attempts"] > MAX_KEY_ATTEMPTS:
             self.store.update_flow(flow_id, flow)
-            return self._failed(request, flow_id, flow, "too_many", status=429)
+            answer = self._failed(request, flow_id, flow, "too_many", status=429)
+            answer.headers["Retry-After"] = "600"
+            return answer
         key = str(form.get("key", ""))
         extra_field = getattr(self.app, "EXTRA_FIELD", "database")
         database = str(form.get(extra_field, ""))[:255 if extra_field == "user" else 120]
@@ -818,11 +889,14 @@ class AuthServer:
         return client
 
     @staticmethod
-    def _token_error(code: str, status: int = 400, description: str = "") -> Response:
+    def _token_error(code: str, status: int = 400, description: str = "", retry_after: int | None = None) -> Response:
         body = {"error": code}
         if description:
             body["error_description"] = description
-        return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+        headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+        if retry_after is not None:
+            headers["Retry-After"] = str(retry_after)
+        return JSONResponse(body, status_code=status, headers=headers)
 
     def _token_response(self, access: str, refresh: str, ttl: int, scope: str) -> Response:
         return JSONResponse({"access_token": access, "token_type": "Bearer", "expires_in": ttl,
@@ -830,8 +904,10 @@ class AuthServer:
                             headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
     async def token(self, request: Request) -> Response:
-        if not self.limits.allow("token", client_ip(request), 120, 60):
-            return self._token_error("slow_down", 429)
+        ip = client_ip(request)
+        reservation = self.limits.reserve("token", ip, 120, 60)
+        if reservation is None:
+            return self._token_error("slow_down", 429, retry_after=60)
         try:
             form = await _form_body(request)
         except RequestBodyRefused as exc:
@@ -858,6 +934,7 @@ class AuthServer:
                 await self._drop_connection(grant)
                 return self._token_error("invalid_target")
             access, refresh, ttl = self.store.issue_tokens(grant)
+            self.limits.release("token", ip, reservation)
             return self._token_response(access, refresh, ttl, grant.scope)
         if grant_type == "refresh_token":
             grant = self.store.rotate_refresh(str(form.get("refresh_token", "")), client.client_id)
@@ -867,12 +944,15 @@ class AuthServer:
             if resource and resource != grant.resource:
                 return self._token_error("invalid_target")
             access, refresh, ttl = self.store.issue_tokens(grant)
+            self.limits.release("token", ip, reservation)
             return self._token_response(access, refresh, ttl, grant.scope)
         return self._token_error("unsupported_grant_type")
 
     async def revoke(self, request: Request) -> Response:
-        if not self.limits.allow("revoke", client_ip(request), 120, 60):
-            return self._token_error("slow_down", 429)
+        ip = client_ip(request)
+        reservation = self.limits.reserve("revoke", ip, 120, 60)
+        if reservation is None:
+            return self._token_error("slow_down", 429, retry_after=60)
         try:
             form = await _form_body(request)
         except RequestBodyRefused as exc:
@@ -885,6 +965,7 @@ class AuthServer:
         self.store.revoke(token)
         if connection is not None:
             await self._disconnect(connection.server, connection.secret)
+        self.limits.release("revoke", ip, reservation)
         return Response(status_code=200, headers={"Cache-Control": "no-store"})
 
     async def _drop_connection(self, grant: Any) -> None:

@@ -240,10 +240,23 @@ class Store:
         return self._db.execute("SELECT COUNT(*) FROM clients WHERE kind='dcr' AND created > ?", (since,)).fetchone()[0]
 
     # ------------------------------------------------------------------ flows
-    def new_flow(self, data: dict[str, Any]) -> str:
+    def new_flow(self, data: dict[str, Any], max_open_flows: int | None = None) -> str:
         flow_id = new_id()
         now = time.time()
         with self._tx() as db:
+            if max_open_flows is not None:
+                if max_open_flows < 1:
+                    raise StoreError("sign-in storage is full")
+                count = db.execute("SELECT COUNT(*) FROM flows WHERE expires > ?", (now,)).fetchone()[0]
+                if count >= max_open_flows:
+                    oldest = db.execute(
+                        "SELECT flow_id FROM flows WHERE expires > ? "
+                        "AND COALESCE(json_extract(data, '$._touched'), 0)=0 ORDER BY created, rowid LIMIT 1",
+                        (now,)).fetchone()
+                    if oldest is None:
+                        raise StoreError("sign-in storage is full")
+                    db.execute("DELETE FROM flows WHERE flow_id=?", (oldest[0],))
+            data = {**data, "_touched": False}
             db.execute("INSERT INTO flows(flow_id, data, sealed, created, expires) VALUES (?,?,?,?,?)",
                        (flow_id, json.dumps(data), None, now, now + FLOW_SECONDS))
         return flow_id
@@ -257,6 +270,15 @@ class Store:
     def update_flow(self, flow_id: str, data: dict[str, Any]) -> None:
         with self._tx() as db:
             db.execute("UPDATE flows SET data=? WHERE flow_id=?", (json.dumps(data), flow_id))
+
+    def touch_flow(self, flow_id: str) -> None:
+        with self._tx() as db:
+            row = db.execute("SELECT data FROM flows WHERE flow_id=?", (flow_id,)).fetchone()
+            if row:
+                data = json.loads(row[0])
+                if not data.get("_touched"):
+                    data["_touched"] = True
+                    db.execute("UPDATE flows SET data=? WHERE flow_id=?", (json.dumps(data), flow_id))
 
     def put_flow_secret(self, flow_id: str, cookie_key: str, secret: dict[str, Any]) -> None:
         """Hold a pasted secret between the sign-in step and "Allow?", openable only with the browser's cookie key."""
