@@ -19,7 +19,7 @@ Your AI assistant finds, reads and files your Nextcloud documents, as you, with 
 
 ## Install it
 
-You need a server on the internet with port 443 open, and a domain name that points to it. The Nextcloud you connect must be reachable by https from the internet.
+You need an x86-64 (amd64) Linux server on the internet with port 443 open, and a domain name that points to it. The Nextcloud you connect must be reachable by https from the internet.
 
 ### With your AI agent
 

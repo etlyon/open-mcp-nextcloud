@@ -597,6 +597,20 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.s / "state").read_text().strip(), "running")
         self.assertFalse([step for step in self.steps() if step.startswith("docker compose stop")])
 
+    def test_an_unsupported_machine_is_refused_before_the_connector_stops(self):
+        self.tree()
+        (self.s / "fake/uname").write_text("#!/bin/sh\necho aarch64\n")
+        (self.s / "fake/uname").chmod(0o755)
+        (self.s / "bin/uname").symlink_to(self.s / "step")
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("x86-64", run.stdout)
+        self.assertEqual((self.s / "state").read_text().strip(), "running")
+        self.assertFalse([step for step in self.steps() if step.startswith("docker compose stop")])
+        self.assertIn("x86-64", (ROOT / "README.md").read_text())
+
     def test_weekly_refuses_a_folder_or_control_file_not_owned_by_root(self):
         for target in (".", "update.sh", ".git"):
             with self.subTest(target=target):

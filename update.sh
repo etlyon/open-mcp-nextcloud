@@ -190,6 +190,11 @@ signed() {
 
 update() {
   [ -f connector.toml ] || { echo "First copy config.example.toml to connector.toml and set public_url."; exit 1; }
+  architecture=$(uname -m 2>/dev/null || true)
+  if [ "$architecture" != x86_64 ] && [ "$architecture" != amd64 ]; then
+    tell "This published connector image needs an x86-64 (amd64) Linux server. Nothing was changed."
+    exit 1
+  fi
   [ ! -L .env ] && { [ ! -e .env ] || [ -f .env ]; } || {
     tell ".env must be a regular file in this folder. Nothing was changed."
     exit 1
