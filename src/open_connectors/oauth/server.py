@@ -60,6 +60,60 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
 }
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+
+
+class RequestBodyRefused(ValueError):
+    def __init__(self, status_code: int):
+        super().__init__(str(status_code))
+        self.status_code = status_code
+
+
+def _content_type_is(request: Request, expected: str) -> bool:
+    parts = [part.strip() for part in request.headers.get("content-type", "").split(";")]
+    if not parts or parts[0].lower() != expected:
+        return False
+    for parameter in parts[1:]:
+        name, separator, value = parameter.partition("=")
+        if (not separator or name.strip().lower() != "charset"
+                or value.strip().strip('"').lower() not in {"utf-8", "utf8"}):
+            return False
+    return True
+
+
+async def _request_body(request: Request, content_type: str) -> bytes:
+    if not _content_type_is(request, content_type):
+        raise RequestBodyRefused(415)
+    declared = request.headers.get("content-length")
+    if declared:
+        try:
+            size = int(declared)
+        except ValueError:
+            raise RequestBodyRefused(400) from None
+        if size < 0:
+            raise RequestBodyRefused(400)
+        if size > MAX_REQUEST_BODY_BYTES:
+            raise RequestBodyRefused(413)
+    chunks: list[bytes] = []
+    received = 0
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > MAX_REQUEST_BODY_BYTES:
+            raise RequestBodyRefused(413)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _form_body(request: Request) -> dict[str, str]:
+    try:
+        text = (await _request_body(request, FORM_CONTENT_TYPE)).decode("utf-8")
+        return dict(parse_qsl(text, keep_blank_values=True, encoding="utf-8", errors="strict",
+                              max_num_fields=100))
+    except RequestBodyRefused:
+        raise
+    except (UnicodeDecodeError, ValueError):
+        raise RequestBodyRefused(400) from None
 
 
 TOOL_SCOPES = ("read", "write", "send", "offline_access")
@@ -213,7 +267,10 @@ class AuthServer:
         if not self.limits.allow("register", ip, 20, 3600) or self.store.count_clients_since(time.time() - 86400) > 5000:
             return JSONResponse({"error": "temporarily_unavailable"}, status_code=429)
         try:
-            body = await request.json()
+            raw_body = await _request_body(request, "application/json")
+            body = json.loads(raw_body.decode("utf-8"))
+        except RequestBodyRefused as exc:
+            return self._reg_error("invalid_client_metadata", "body was refused", exc.status_code)
         except (ValueError, UnicodeDecodeError, RecursionError):
             return self._reg_error("invalid_client_metadata", "body must be JSON")
         if not isinstance(body, dict):
@@ -253,8 +310,8 @@ class AuthServer:
         return JSONResponse(out, status_code=201, headers={"Cache-Control": "no-store"})
 
     @staticmethod
-    def _reg_error(code: str, description: str) -> Response:
-        return JSONResponse({"error": code, "error_description": description}, status_code=400)
+    def _reg_error(code: str, description: str, status: int = 400) -> Response:
+        return JSONResponse({"error": code, "error_description": description}, status_code=status)
 
     # ------------------------------------------------------------------ authorize
     def _error_page(self, request: Request, code: str, status: int = 400) -> Response:
@@ -349,7 +406,10 @@ class AuthServer:
         if isinstance(loaded, Response):
             return loaded
         flow_id, flow, cookie_key = loaded
-        form = await request.form()
+        try:
+            form = await _form_body(request)
+        except RequestBodyRefused as exc:
+            return self._error_page(request, "bad_request", exc.status_code)
         if not hmac.compare_digest(str(form.get("csrf", "")), flow.get("csrf", "")):
             return self._error_page(request, "expired", 400)
         return flow_id, flow, cookie_key, form
@@ -745,7 +805,10 @@ class AuthServer:
     async def token(self, request: Request) -> Response:
         if not self.limits.allow("token", client_ip(request), 120, 60):
             return self._token_error("slow_down", 429)
-        form = await request.form()
+        try:
+            form = await _form_body(request)
+        except RequestBodyRefused as exc:
+            return self._token_error("invalid_request", exc.status_code)
         client = await self._client_auth(request, form)
         if isinstance(client, Response):
             return client
@@ -783,7 +846,10 @@ class AuthServer:
     async def revoke(self, request: Request) -> Response:
         if not self.limits.allow("revoke", client_ip(request), 120, 60):
             return self._token_error("slow_down", 429)
-        form = await request.form()
+        try:
+            form = await _form_body(request)
+        except RequestBodyRefused as exc:
+            return self._token_error("invalid_request", exc.status_code)
         client = await self._client_auth(request, form)
         if isinstance(client, Response):
             return client
