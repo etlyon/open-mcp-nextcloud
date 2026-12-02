@@ -5,12 +5,15 @@ No network. No credential file.
 
 from __future__ import annotations
 
+import asyncio
+import gzip
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 from fastmcp.exceptions import ToolError
 from starlette.requests import Request
 
@@ -54,6 +57,34 @@ class Ctx:
 
 class Tool:
     name = "nextcloud_delete"
+
+
+class _RawOnlyResponse:
+    headers = httpx.Headers()
+
+    async def aiter_bytes(self):
+        yield b""
+
+    async def aiter_raw(self):
+        yield b"12345"
+
+
+class _SlowHeadersTransport(httpx.AsyncBaseTransport):
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, content=b"ok")
+
+
+class _SlowBodyStream(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        for chunk in (b"a", b"b", b"c"):
+            await asyncio.sleep(0.006)
+            yield chunk
+
+
+class _SlowBodyTransport(httpx.AsyncBaseTransport):
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_SlowBodyStream())
 
 
 class SharedSecurity(unittest.IsolatedAsyncioTestCase):
@@ -142,6 +173,46 @@ class SharedSecurity(unittest.IsolatedAsyncioTestCase):
                 os.environ["SSL_CERT_FILE"] = saved
         inner = transport._inner
         self.assertIs(getattr(inner, "_trust_env", False), False)
+
+    async def test_http_client_requests_unencoded_replies(self):
+        seen: dict[str, str] = {}
+
+        async def answer(request: httpx.Request) -> httpx.Response:
+            seen["accept_encoding"] = request.headers.get("accept-encoding", "")
+            return httpx.Response(200, content=b"ok")
+
+        async with net.client_for(transport=httpx.MockTransport(answer)) as client:
+            response = await client.get("https://public.example/test")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(seen["accept_encoding"], "identity")
+
+    async def test_http_reader_refuses_encoded_replies(self):
+        response = httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            content=gzip.compress(b"small answer"),
+        )
+        with self.assertRaises(net.AddressError):
+            await net.read_capped(response, 1024)
+
+    async def test_http_reader_counts_raw_wire_bytes(self):
+        with self.assertRaises(net.AddressError):
+            await net.read_capped(_RawOnlyResponse(), 4)  # type: ignore[arg-type]
+
+    async def test_http_reader_keeps_unencoded_buffered_replies(self):
+        response = httpx.Response(200, content=b"small answer")
+        self.assertEqual(await net.read_capped(response, 1024), b"small answer")
+
+    async def test_http_deadline_includes_response_headers(self):
+        with self.assertRaises(httpx.TimeoutException):
+            async with net.client_for(timeout=0.01, transport=_SlowHeadersTransport()) as client:
+                await client.get("https://public.example/test")
+
+    async def test_http_deadline_covers_the_whole_body(self):
+        with self.assertRaises(httpx.TimeoutException):
+            async with net.client_for(timeout=0.01, transport=_SlowBodyTransport()) as client:
+                async with client.stream("GET", "https://public.example/test") as response:
+                    await net.read_capped(response, 1024)
 
     def test_throttle_is_per_key(self):
         clock = {"now": 1000.0}

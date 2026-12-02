@@ -198,6 +198,51 @@ class PinnedTransport(httpx.AsyncBaseTransport):
         await self._inner.aclose()
 
 
+class _DeadlineStream(httpx.AsyncByteStream):
+    """Keep the request's one deadline while its response body is read."""
+
+    def __init__(self, stream: httpx.AsyncByteStream, deadline: float, request: httpx.Request):
+        self._stream = stream
+        self._deadline = deadline
+        self._request = request
+
+    async def __aiter__(self):
+        try:
+            async with asyncio.timeout_at(self._deadline):
+                async for chunk in self._stream:
+                    yield chunk
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout(
+                "The request exceeded its total timeout.", request=self._request,
+            ) from exc
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class _DeadlineTransport(httpx.AsyncBaseTransport):
+    """Apply one wall-clock allowance to response headers and body together."""
+
+    def __init__(self, transport: httpx.AsyncBaseTransport, timeout: float):
+        self._transport = transport
+        self._timeout = timeout
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        try:
+            async with asyncio.timeout_at(deadline):
+                response = await self._transport.handle_async_request(request)
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout(
+                "The request exceeded its total timeout.", request=request,
+            ) from exc
+        response.stream = _DeadlineStream(response.stream, deadline, request)
+        return response
+
+    async def aclose(self) -> None:
+        await self._transport.aclose()
+
+
 def client_for(
     *,
     timeout: float = DEFAULT_TIMEOUT,
@@ -212,20 +257,32 @@ def client_for(
     ``transport`` is for tests only (an in-process fake server); production
     callers never pass it.
     """
+    request_headers = httpx.Headers(headers or {})
+    request_headers["Accept-Encoding"] = "identity"
+    guarded_transport = transport or PinnedTransport(
+        denied_hosts=denied_hosts, allowed_hosts=allowed_hosts,
+    )
     return httpx.AsyncClient(
-        transport=transport or PinnedTransport(denied_hosts=denied_hosts, allowed_hosts=allowed_hosts),
+        transport=_DeadlineTransport(guarded_transport, timeout),
         timeout=httpx.Timeout(timeout, connect=PROBE_TIMEOUT),
         follow_redirects=False,
         trust_env=False,
-        headers=headers or {},
+        headers=request_headers,
     )
 
 
 async def read_capped(response: httpx.Response, max_bytes: int) -> bytes:
-    """Read a streamed response body, refusing anything larger than ``max_bytes``."""
+    """Read raw response bytes, refusing encoding or more than ``max_bytes``."""
+    if "content-encoding" in response.headers:
+        raise AddressError("too_large")
+    if getattr(response, "is_stream_consumed", False):
+        body = response.content
+        if len(body) > max_bytes:
+            raise AddressError("too_large")
+        return body
     chunks: list[bytes] = []
     size = 0
-    async for chunk in response.aiter_bytes():
+    async for chunk in response.aiter_raw():
         size += len(chunk)
         if size > max_bytes:
             raise AddressError("too_large")
