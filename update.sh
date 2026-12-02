@@ -18,6 +18,7 @@ failure_told=0
 connector_stopped=0
 files_changed=0
 interrupted=0
+checkout_was_interrupted=0
 failure_line="starting the update"
 
 on_exit() {
@@ -47,6 +48,7 @@ main() {
     --no-weekly) no_weekly ;;
     "") exec 9>.update-lock
         flock -n 9 || { echo "Another update is running."; exit 1; }
+        if [ -e .git/index.lock ] || [ -L .git/index.lock ]; then checkout_was_interrupted=1; fi
         rm -f .git/index.lock
         update ;;
     *) echo "unknown: $1"; exit 2 ;;
@@ -193,6 +195,10 @@ update() {
     exit 1
   }
   if [ -e before-update/running ] && [ "$(cat before-update/running)" != "$(installed)" ]; then
+    if [ "$checkout_was_interrupted" -eq 0 ] && ! git_ diff --quiet HEAD; then
+      tell "Files of this folder were changed by hand after the update stopped, so they were kept. The copy of the earlier data is in before-update."
+      exit 1
+    fi
     say "The last update did not finish: going back first."
     back || { tell "Going back to $(installed) did not work. The copy of its data is in before-update. Look at: docker compose logs"; exit 1; }
     end

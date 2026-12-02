@@ -644,6 +644,24 @@ class UpdateTests(unittest.TestCase):
                 self.is_on("v0.2.2", "c", run.stdout + run.stderr)
                 self.assertFalse((self.home / ".git/index.lock").exists())
 
+    def test_a_hand_edit_after_an_interrupted_update_is_kept(self):
+        self.tree()
+        self.run_()
+        checkout = next(n for n, step in enumerate(self.steps(), 1) if " checkout -q " in f" {step} ")
+        self.tree()
+        interrupted = self.run_(checkout, "after")
+        self.assertEqual(interrupted.returncode, -9, interrupted.stdout + interrupted.stderr)
+        (self.home / "MARK").write_text("kept by the operator\n")
+
+        resumed = self.run_()
+
+        self.assertEqual(resumed.returncode, 1, resumed.stdout + resumed.stderr)
+        self.assertIn("changed by hand", resumed.stdout)
+        self.assertEqual((self.home / "MARK").read_text(), "kept by the operator\n")
+        self.assertEqual((self.s / "state").read_text().strip(), "stopped")
+        self.assertTrue((self.home / "before-update/running").exists())
+        self.assertFalse((self.home / ".failed").exists())
+
     def test_by_hand_install_uses_a_root_owned_control_folder(self):
         readme = (ROOT / "README.md").read_text()
         self.assertRegex(readme, rf"sudo git clone https://github\.com/[^/]+/{NAME} /opt/{NAME}")
