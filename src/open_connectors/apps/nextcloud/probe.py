@@ -235,6 +235,8 @@ async def poll_login(server_url: str, poll_token: str, *, transport: httpx.Async
         status, body = await _send(client, "POST", origin.join(LOGIN_POLL_PATH), data={"token": poll_token})
     if status == 404:
         return None
+    if status == 429 or 500 <= status < 600:
+        raise NextcloudCheckError("login_wait")
     if status != 200:
         raise NextcloudCheckError("login_failed")
     payload = _json_or_none(body)

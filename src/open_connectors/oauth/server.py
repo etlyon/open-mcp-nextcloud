@@ -617,6 +617,8 @@ class AuthServer:
             poll_token = self.store.open_flow_value(flow_id, cookie_key, login.get("poll", ""))["poll_token"]
             granted = await self.app.poll_login(flow["server_url"], poll_token, denied_hosts=self._denied)
         except (StoreError, KeyError, net.AddressError, self.app.CheckError) as exc:
+            if getattr(exc, "code", "") in ("timeout", "login_wait"):
+                return self._render(request, flow_id, flow)
             flow["login"] = None
             self._stop_waiting(host, flow_id)
             flow["error_detail"] = getattr(exc, "detail", "") or ""

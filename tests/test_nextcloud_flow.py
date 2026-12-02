@@ -221,6 +221,31 @@ class NextcloudFlow(unittest.TestCase):
             release.set()
             self.application.auth.app.poll_login = original
 
+    def test_a_temporary_poll_failure_keeps_the_same_login_open(self):
+        original = self.application.auth.app.poll_login
+        try:
+            for code in ("timeout", "login_wait"):
+                with self.subTest(code=code):
+                    client_id = self.register()
+                    _, path, _ = self.to_key_step(client_id)
+                    self.client.get(path)  # starts one Nextcloud login flow
+                    flow_id = path.rsplit("/", 1)[-1]
+                    before = self.application.store.get_flow(flow_id)["login"]
+
+                    async def temporary(*args, code=code, **kwargs):
+                        raise self.application.auth.app.CheckError(code)
+
+                    self.application.auth.app.poll_login = temporary
+                    waiting = self.client.get(path)
+                    after = self.application.store.get_flow(flow_id)["login"]
+
+                    self.assertEqual(waiting.status_code, 200, waiting.text)
+                    self.assertIn("Click Log in, then Grant access", waiting.text)
+                    self.assertEqual(after["flow_token"], before["flow_token"])
+                    self.assertEqual(after["poll"], before["poll"])
+        finally:
+            self.application.auth.app.poll_login = original
+
     def test_revoke_goes_ahead_when_nextcloud_fails(self):
         client_id = self.register()
         verifier, path, _ = self.to_key_step(client_id)

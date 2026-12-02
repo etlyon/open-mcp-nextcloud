@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import httpx
 from starlette.testclient import TestClient
 
 from open_connectors import net
@@ -68,6 +69,24 @@ class Probe(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(probe.NextcloudCheckError) as ctx:
             await probe.identify(f"https://{HOST}", password, login_name, transport=self.t)
         self.assertEqual(ctx.exception.code, "password_refused")
+
+    async def test_temporary_login_poll_answers_stay_temporary(self):
+        for status in (429, 500, 502, 503, 599):
+            async def answer(request, status=status):
+                return httpx.Response(status, request=request)
+
+            with self.subTest(status=status), self.assertRaises(probe.NextcloudCheckError) as ctx:
+                await probe.poll_login(
+                    f"https://{HOST}", POLL_TOKEN, transport=httpx.MockTransport(answer)
+                )
+            self.assertEqual(ctx.exception.code, "login_wait")
+
+        async def timeout(request):
+            raise httpx.ReadTimeout("wait", request=request)
+
+        with self.assertRaises(probe.NextcloudCheckError) as ctx:
+            await probe.poll_login(f"https://{HOST}", POLL_TOKEN, transport=httpx.MockTransport(timeout))
+        self.assertEqual(ctx.exception.code, "timeout")
 
     async def test_hostile_login_answers(self):
         for mode in ("hostile_poll", "bad_token"):
