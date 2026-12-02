@@ -249,6 +249,44 @@ class UpdateTests(unittest.TestCase):
         self.run_()
         self.is_on("v0.2.5", "d")
 
+    def key_transition(self):
+        source = self.s / f"x/{NAME}"
+        (source / "release-key.next").write_text(self.key("next"))
+        (source / "MARK").write_text("v0.2.4")
+        self.git("add", "release-key.next", "MARK")
+        self.git("commit", "-qm", "v0.2.4")
+        self.git("tag", "v0.2.4")
+        self.publish("v0.2.4", "e")
+        (source / "MARK").write_text("v0.2.5")
+        self.git("commit", "-qam", "v0.2.5")
+        self.git("tag", "v0.2.5")
+        self.publish("v0.2.5", "f", key="next")
+        self.latest("v0.2.5")
+
+    def test_an_install_crosses_a_signing_key_transition_it_missed(self):
+        self.tree()
+        self.key_transition()
+        run = self.run_()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.is_on("v0.2.5", "f", run.stdout + run.stderr)
+        self.assertIn("v0.2.2 first", run.stdout)
+        self.assertIn("v0.2.4 first", run.stdout)
+
+    def test_a_fresh_transition_checkout_reaches_the_next_signed_release(self):
+        self.tree(installed=False)
+        self.key_transition()
+        shutil.rmtree(self.home)
+        self.git("clone", "-q", "--branch", "v0.2.4", str(self.s / f"x/{NAME}"), str(self.home), cwd=self.s)
+        (self.home / "connector.toml").write_text("x")
+        self.latest("v0.2.4")
+        first = self.run_()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.is_on("v0.2.4", "e", first.stdout + first.stderr)
+        self.latest("v0.2.5")
+        second = self.run_()
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.is_on("v0.2.5", "f", second.stdout + second.stderr)
+
     def test_a_kill_anywhere_in_a_good_update_still_ends_on_the_new_release(self):
         def then():
             again = self.run_()

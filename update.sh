@@ -6,7 +6,8 @@
 #   ./update.sh --no-weekly   stop doing that
 #
 # A release is signed. Its release.txt names the connector, the release, the commit of its files and the digest of its
-# image; release.txt.sig signs that with the key of the file release-key. Nothing is taken that the signature does not name.
+# image; release.txt.sig signs that with release-key or, during a key transition, release-key.next. Nothing is taken that
+# the signature does not name. An installed connector takes stable releases in order so it cannot miss that transition.
 # A message for the owner goes to update.log, and to the program ./notify if there is one.
 set -eu
 APP=nextcloud
@@ -150,7 +151,11 @@ signed() {
   for file in release.txt release.txt.sig; do
     curl -fsSL -m 60 --max-filesize 65536 -o ".$file" "$releases/download/$1/$file" || { tell "Release $1 has no signature that can be read ($file). Nothing was changed."; exit 1; }
   done
-  ssh-keygen -Y verify -f release-key -I release -n open-mcp-release -s .release.txt.sig <.release.txt >/dev/null 2>&1 || { tell "The signature of release $1 is wrong. Nothing was changed."; exit 1; }
+  if ! ssh-keygen -Y verify -f release-key -I release -n open-mcp-release -s .release.txt.sig <.release.txt >/dev/null 2>&1 &&
+    { [ ! -f release-key.next ] || ! ssh-keygen -Y verify -f release-key.next -I release -n open-mcp-release -s .release.txt.sig <.release.txt >/dev/null 2>&1; }; then
+    tell "The signature of release $1 is wrong, or this installation missed a signing-key transition. Nothing was changed."
+    exit 1
+  fi
   repository=$(echo "$origin" | awk -F/ '{print tolower($(NF-1) "/" $NF)}')
   case $origin in https://github.com/*) registry='ghcr\.io' ;; *) registry='[a-z0-9.:-]+' ;; esac
   if [ "$(wc -l <.release.txt)" -ne 3 ] || [ "$(sed -n 1p .release.txt)" != "$NAME $1" ] ||
@@ -187,7 +192,23 @@ update() {
     say "$now is newer than the latest stable release $tag; nothing to do."
     return
   fi
-  if [ "$(cat .failed 2>/dev/null || true)" = "$tag" ]; then
+  failed_tag=$(cat .failed 2>/dev/null || true)
+  latest_tag=$tag
+  if [ "$now" != none ]; then
+    stable_tags=$(git_ ls-remote --tags --refs origin) || { tell "The stable release list cannot be read. Nothing was changed."; exit 1; }
+    for candidate in $(printf '%s\n' "$stable_tags" | sed -n 's|^[^[:space:]]\{1,\}[[:space:]]\{1,\}refs/tags/\(v[0-9]\+\.[0-9]\+\.[0-9]\+\)$|\1|p' | sort -Vu); do
+      if [ "$candidate" != "$now" ] && [ "$candidate" != "$failed_tag" ] &&
+        [ "$(printf '%s\n%s\n' "$now" "$candidate" | sort -V | tail -1)" = "$candidate" ] &&
+        [ "$(printf '%s\n%s\n' "$candidate" "$latest_tag" | sort -V | tail -1)" = "$latest_tag" ]; then
+        tag=$candidate
+        break
+      fi
+    done
+    if [ "$tag" != "$latest_tag" ]; then
+      say "Taking signed release $tag first so this installation follows every signing-key transition; $latest_tag follows on a later check."
+    fi
+  fi
+  if [ "$failed_tag" = "$tag" ]; then
     say "$tag failed its check before: waiting for the next release (to try it again: rm .failed)."
     return
   fi
@@ -255,6 +276,7 @@ update() {
     end
     rm -f .failed
     say "Updated from $now to $tag."
+    if [ "$tag" != "$latest_tag" ]; then update; fi
     return
   fi
   echo "$tag" >.failed
@@ -262,6 +284,7 @@ update() {
   if back && works; then
     end
     tell "The update to $tag failed its check. $now is back and answers."
+    if [ "$tag" != "$latest_tag" ]; then update; return; fi
   else
     tell "The update to $tag failed, and $now does not answer either. The copy of its data is in before-update. Look at: docker compose logs"
   fi
