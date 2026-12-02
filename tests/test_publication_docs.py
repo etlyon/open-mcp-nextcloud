@@ -65,6 +65,10 @@ class PublicationDocsTests(unittest.TestCase):
             self.assertEqual(len(found), 1)
             self.assertRegex(found[0], r"@sha256:[0-9a-f]{64}$")
 
+    def test_the_container_user_is_numeric_for_data_restore(self):
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        self.assertRegex(dockerfile, r"(?m)^USER 10001:10001$")
+
     def test_assistant_steps_link_official_sources(self):
         guide = (ROOT / "docs" / "assistants.md").read_text()
         for words in ("Customize > Connectors", "Add custom MCP server", "Custom MCP Connector",
