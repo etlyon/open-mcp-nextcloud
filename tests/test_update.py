@@ -40,6 +40,8 @@ case "$*" in
     if [ -f "$S/pull-fails" ] && grep -q 'caddy:next@sha256:' "$compose"; then exit 1; fi ;;
   "compose stop"*) echo stopped >"$S/state" ;;
   "compose create"*) image >"$S/image"; echo stopped >"$S/state" ;;
+  "compose ps -q connector"*) [ "$(cat "$S/state" 2>/dev/null)" = running ] && echo id ;;
+  "compose ps -q caddy"*) [ -f "$S/proxy-running" ] && echo proxy-id ;;
   "compose ps -aq"*) [ ! -f "$S/image" ] || { echo id; [ ! -f "$S/oneoff" ] || echo run-id; } ;;
   "compose cp connector:/data/. before-update/data/"*) cp -a "$S/volume/." before-update/data/ ;;
   "compose cp before-update/data/. connector:/data/"*) cp -a before-update/data/. "$S/volume/" ;;
@@ -48,6 +50,10 @@ case "$*" in
   "cp -a id:/data "*) cp -a "$S/volume" "$4" ;;
   "cp -a "*) case "${3-}${4-}" in *'
 '*) exit 1 ;; esac; cp -a "$3" "$S/volume/" ;;
+  "compose up -d --no-build --force-recreate caddy")
+    cp Caddyfile "$S/proxy-file"
+    n=0; [ ! -f "$S/proxy-reloads" ] || read -r n <"$S/proxy-reloads"
+    echo $((n + 1)) >"$S/proxy-reloads" ;;
   "compose up"*) image >"$S/image"; echo running >"$S/state"
     if [ "$(image)" = b ]; then echo broken >"$S/volume/people"; echo x >"$S/volume/new-file"; [ ! -f "$S/add-oneoff" ] || touch "$S/oneoff"; fi ;;
   *) echo "docker $*: not expected" >&2; exit 1 ;;
@@ -112,6 +118,7 @@ class UpdateTests(unittest.TestCase):
         git("init", "-q", "-b", "main")
         shutil.copy(ROOT / "update.sh", s / f"x/{NAME}")
         shutil.copy(ROOT / "compose.yaml", s / f"x/{NAME}")
+        shutil.copy(ROOT / "Caddyfile", s / f"x/{NAME}")
         (s / f"x/{NAME}/release-key").write_text(self.key("the"))
         for n, letter in enumerate(("a", second, "d"), 1):
             tag = f"v0.2.{n}"
@@ -443,6 +450,58 @@ class UpdateTests(unittest.TestCase):
 
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.is_on("v0.2.2", "c", run.stdout + run.stderr)
+
+    def test_an_update_leaves_an_intentionally_stopped_connector_stopped(self):
+        self.tree()
+        (self.s / "state").write_text("stopped\n")
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((self.home / ".installed").read_text().strip(), "v0.2.2")
+        self.assertEqual((self.home / "MARK").read_text(), "v0.2.2")
+        self.assertEqual((self.s / "image").read_text().strip(), "c")
+        self.assertEqual((self.s / "state").read_text().strip(), "stopped")
+        self.assertIn("left the connector stopped", run.stdout)
+        self.assertFalse((self.home / "before-update").exists())
+
+    def proxy_release(self, image):
+        self.latest("v0.2.3")
+        first = self.run_()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.is_on("v0.2.3", "d")
+        source = self.s / f"x/{NAME}"
+        proxy = source / "Caddyfile"
+        old = proxy.read_text()
+        proxy.write_text(old + "\n# next signed proxy configuration\n")
+        new = proxy.read_text()
+        self.git("commit", "-qam", "v0.2.4")
+        self.git("tag", "v0.2.4")
+        self.publish("v0.2.4", image)
+        self.latest("v0.2.4")
+        (self.s / "proxy-running").touch()
+        (self.s / "proxy-file").write_text(old)
+        return old, new
+
+    def test_a_running_proxy_uses_the_new_signed_configuration(self):
+        self.tree()
+        _, new = self.proxy_release("e")
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((self.s / "proxy-file").read_text(), new)
+        self.assertEqual((self.s / "proxy-reloads").read_text().strip(), "1")
+
+    def test_a_failed_update_restores_the_running_proxys_configuration(self):
+        self.tree()
+        old, _ = self.proxy_release("b")
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual((self.s / "proxy-file").read_text(), old)
+        self.assertEqual((self.s / "proxy-reloads").read_text().strip(), "2")
 
     def test_a_kill_before_anything_changed_does_not_leave_it_stopped(self):
         stop = self.step_of("docker compose stop", "c")

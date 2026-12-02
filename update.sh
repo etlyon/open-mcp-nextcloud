@@ -100,6 +100,22 @@ start() {
   connector_stopped=0
 }
 
+was_running_before() {
+  [ ! -f before-update/was-running ] || [ "$(cat before-update/was-running)" = 1 ]
+}
+
+restore_running_state() {
+  if was_running_before; then start; else connector_stopped=0; fi
+}
+
+reload_proxy_between() {
+  from=$1 to=$2
+  if ! git_ diff --quiet "$from" "$to" -- Caddyfile &&
+     [ -n "$(docker compose ps -q caddy 2>/dev/null || true)" ]; then
+    docker compose up -d --no-build --force-recreate caddy
+  fi
+}
+
 stop_connector() {
   docker compose stop connector || return
   connector_stopped=1
@@ -128,15 +144,18 @@ set_installed() {
 
 # Everything as it was before: the files, the image and the data. The first step that fails ends it, and the copy stays.
 back() {
-  { stop_connector || true; } &&
+  from=$(git_ rev-parse HEAD) &&
+  to=$(cat before-update/commit) &&
+  { if was_running_before; then stop_connector || true; else connector_stopped=0; fi; } &&
     rm -f .git/index.lock &&
-    git_ checkout -q -f "$(cat before-update/commit)" &&
+    git_ checkout -q -f "$to" &&
     files_changed=1 &&
     cp -p before-update/env .env &&
     docker compose create --no-build --force-recreate connector &&
     empty_data &&
     docker compose cp before-update/data/. connector:/data/ &&
-    start
+    restore_running_state &&
+    reload_proxy_between "$from" "$to"
 }
 
 # Only this connector's own volume, through its own image.
@@ -177,7 +196,7 @@ update() {
     back || { tell "Going back to $(installed) did not work. The copy of its data is in before-update. Look at: docker compose logs"; exit 1; }
     end
   elif [ -e before-update ]; then
-    start || tell "$(installed) does not start. Look at: docker compose logs"
+    restore_running_state || tell "$(installed) does not return to its earlier state. Look at: docker compose logs"
     end
   fi
   origin=$(git_ remote get-url origin)
@@ -262,6 +281,8 @@ update() {
   failure_line="creating the before-update copy"
   mkdir -m 700 before-update
   mkdir -m 700 before-update/data
+  if [ -n "$(docker compose ps -q connector 2>/dev/null || true)" ] ||
+     [ -z "$(docker compose ps -aq connector 2>/dev/null || true)" ]; then echo 1 >before-update/was-running; else echo 0 >before-update/was-running; fi
   git_ rev-parse HEAD >before-update/commit
   cp -p .env before-update/env
   if [ "$adopting" -eq 1 ] && [ -z "$(docker compose ps -aq connector 2>/dev/null || true)" ]; then
@@ -271,14 +292,14 @@ update() {
       exit 1
     }
   fi
-  if ! stop_connector; then
-    start || true
+  if was_running_before && ! stop_connector; then
+    restore_running_state || true
     end
     tell "The data could not be copied aside before $tag. $now goes on."
     exit 1
   fi
   if ! docker compose cp connector:/data/. before-update/data/; then
-    start || true
+    restore_running_state || true
     end
     tell "The data could not be copied aside before $tag. $now goes on."
     exit 1
@@ -288,11 +309,15 @@ update() {
   echo "$tag" >before-update/running
   failure_line="putting the signed files in place"
   release_started=0
-  if git_ checkout -q "$commit" && files_changed=1 && set_env IMAGE "$image" && start && release_started=1 && works; then
+  left_stopped=0
+  if git_ checkout -q "$commit" && files_changed=1 && set_env IMAGE "$image" &&
+    { if was_running_before; then start && release_started=1 && reload_proxy_between "$(cat before-update/commit)" "$commit" && works;
+      else docker compose create --no-build --force-recreate connector && connector_stopped=0 && left_stopped=1 && reload_proxy_between "$(cat before-update/commit)" "$commit"; fi; }; then
     set_installed "$tag"
     end
     rm -f .failed
-    say "Updated from $now to $tag."
+    if [ "$left_stopped" -eq 1 ]; then say "Updated from $now to $tag and left the connector stopped as it was."
+    else say "Updated from $now to $tag."; fi
     if [ "$tag" != "$latest_tag" ]; then update; fi
     return
   fi
