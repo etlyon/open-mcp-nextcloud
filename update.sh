@@ -47,6 +47,7 @@ main() {
     --no-weekly) no_weekly ;;
     "") exec 9>.update-lock
         flock -n 9 || { echo "Another update is running."; exit 1; }
+        rm -f .git/index.lock
         update ;;
     *) echo "unknown: $1"; exit 2 ;;
   esac

@@ -630,6 +630,20 @@ class UpdateTests(unittest.TestCase):
             self.assertTrue(install_stops)
             self.assertTrue(all(" -t 300" in step for step in install_stops), install_stops)
 
+    def test_an_interrupted_checkout_is_taken_up_on_the_next_run(self):
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                self.tree(installed=installed)
+                if not installed:
+                    self.latest("v0.2.2")
+                (self.home / ".git/index.lock").write_text("left by the interrupted update\n")
+
+                run = self.run_()
+
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.is_on("v0.2.2", "c", run.stdout + run.stderr)
+                self.assertFalse((self.home / ".git/index.lock").exists())
+
     def test_by_hand_install_uses_a_root_owned_control_folder(self):
         readme = (ROOT / "README.md").read_text()
         self.assertRegex(readme, rf"sudo git clone https://github\.com/[^/]+/{NAME} /opt/{NAME}")
