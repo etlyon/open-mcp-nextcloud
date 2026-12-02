@@ -201,6 +201,12 @@ def is_cimd_client_id(client_id: str) -> bool:
     return parts is not None and parts.scheme == "https" and parts.path not in ("", "/") and "#" not in client_id
 
 
+def cimd_host_listed(settings: Settings, client_id: str) -> bool:
+    """Whether a metadata-document address names an operator-listed assistant host."""
+    host = (urlsplit(client_id).hostname or "").lower()
+    return bool(host and any(host == listed for assistant in settings.assistants for listed in assistant.cimd_hosts))
+
+
 async def _fetch_cimd(client_id: str, settings: Settings) -> dict[str, Any]:
     try:
         async with net.client_for(timeout=net.PROBE_TIMEOUT, denied_hosts=settings.denied_hosts,
@@ -220,21 +226,21 @@ async def _fetch_cimd(client_id: str, settings: Settings) -> dict[str, Any]:
     return doc
 
 
-async def load_client(client_id: str, store: Store, settings: Settings) -> ClientInfo:
+async def load_client(client_id: str, store: Store, settings: Settings, *, fetch_missing: bool = True) -> ClientInfo:
     if not client_id or len(client_id) > 2048:
         raise ClientError("invalid_client", "unknown client")
     if is_cimd_client_id(client_id):
         cached = store.get_client(client_id)
         doc: dict[str, Any] | None = None
-        if cached and cached[0] == "cimd" and time.time() - float(cached[1].get("_fetched", 0)) < CIMD_TTL:
+        if cached and cached[0] == "cimd" and (not fetch_missing or time.time() - float(cached[1].get("_fetched", 0)) < CIMD_TTL):
             doc = cached[1]
+        fetched = False
         if doc is None:
+            if not fetch_missing:
+                raise ClientError("invalid_client", "unknown client")
             doc = await _fetch_cimd(client_id, settings)
             doc = {**doc, "_fetched": time.time()}
-            try:
-                store.save_client(client_id, "cimd", doc)
-            except StoreError:
-                raise ClientError("invalid_client", "the client metadata document could not be stored") from None
+            fetched = True
         methods = _auth_methods(doc)
         if "none" not in methods:
             raise ClientError("invalid_client", "this connector accepts metadata-document clients as public clients only")
@@ -242,6 +248,11 @@ async def load_client(client_id: str, store: Store, settings: Settings) -> Clien
         if not isinstance(uris, list) or not all(isinstance(u, str) for u in uris) or not uris:
             raise ClientError("invalid_client", "the client metadata document has no redirect URIs")
         checked, app_type = cimd_client_redirects(list(uris))
+        if fetched:
+            try:
+                store.save_client(client_id, "cimd", doc)
+            except StoreError:
+                raise ClientError("invalid_client", "the client metadata document could not be stored") from None
         return ClientInfo(client_id=client_id, kind="cimd", redirect_uris=checked,
                           client_name=plain_name(doc.get("client_name")) or str(urlsplit(client_id).hostname),
                           application_type=app_type, auth_method="none")

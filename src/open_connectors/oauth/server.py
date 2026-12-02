@@ -340,6 +340,9 @@ class AuthServer:
             return self._error_page(request, "too_many", 429)
         client_id = q.get("client_id", "")
         redirect_uri = q.get("redirect_uri", "")
+        if (not self.s.other_assistants and client_registry.is_cimd_client_id(client_id)
+                and not client_registry.cimd_host_listed(self.s, client_id)):
+            return self._error_page(request, "not_allowed", 403)
         try:
             client = await client_registry.load_client(client_id, self.store, self.s)
         except client_registry.ClientError:
@@ -791,7 +794,7 @@ class AuthServer:
             except (ValueError, UnicodeDecodeError):
                 return self._token_error("invalid_client", 401)
         try:
-            client = await client_registry.load_client(client_id, self.store, self.s)
+            client = await client_registry.load_client(client_id, self.store, self.s, fetch_missing=False)
         except client_registry.ClientError:
             return self._token_error("invalid_client", 401)
         if client.auth_method != "none":
