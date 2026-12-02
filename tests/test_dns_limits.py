@@ -1,0 +1,94 @@
+import asyncio
+import socket
+import threading
+import unittest
+from unittest.mock import patch
+
+from open_connectors import net
+
+
+def _answers(*addresses: str):
+    return [
+        (
+            socket.AF_INET6 if ":" in address else socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            (address, 443, 0, 0) if ":" in address else (address, 443),
+        )
+        for address in addresses
+    ]
+
+
+class ResolverLimits(unittest.IsolatedAsyncioTestCase):
+    async def test_name_lookups_do_not_use_the_event_loops_shared_pool(self):
+        loop = asyncio.get_running_loop()
+        executors = []
+        original = type(loop).run_in_executor
+
+        def observed(current_loop, executor, function, *args):
+            executors.append(executor)
+            return original(current_loop, executor, function, *args)
+
+        with (
+            patch.object(type(loop), "run_in_executor", new=observed),
+            patch.object(socket, "getaddrinfo", return_value=_answers("8.8.8.8")),
+        ):
+            self.assertEqual(await net.resolve_public("example.test"), ["8.8.8.8"])
+
+        self.assertEqual(len(executors), 1)
+        self.assertIsNotNone(executors[0])
+
+    async def test_a_timed_out_lookup_keeps_its_slot_until_the_call_ends(self):
+        limit = getattr(net, "MAX_DNS_LOOKUPS", 4)
+        release = threading.Event()
+        lock = threading.Lock()
+        started = 0
+
+        def blocked(*_args, **_kwargs):
+            nonlocal started
+            with lock:
+                started += 1
+            release.wait(2)
+            return _answers("8.8.8.8")
+
+        try:
+            with (
+                patch.object(net, "PROBE_TIMEOUT", 0.05),
+                patch.object(socket, "getaddrinfo", side_effect=blocked),
+            ):
+                tasks = [
+                    asyncio.create_task(net.resolve_public(f"slow-{index}.example"))
+                    for index in range(limit)
+                ]
+                deadline = asyncio.get_running_loop().time() + 1
+                while started < limit and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.005)
+                self.assertEqual(started, limit)
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                self.assertTrue(all(isinstance(result, net.AddressError) for result in results))
+
+                with self.assertRaises(net.AddressError):
+                    await net.resolve_public("one-more.example")
+                self.assertEqual(started, limit)
+        finally:
+            release.set()
+            await asyncio.sleep(0.05)
+
+    async def test_all_answers_are_checked_but_only_three_are_tried(self):
+        public = ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9"]
+        with patch.object(socket, "getaddrinfo", return_value=_answers(*public)):
+            self.assertEqual(await net.resolve_public("many.example"), public[:3])
+
+        with patch.object(
+            socket,
+            "getaddrinfo",
+            return_value=_answers(*public, "127.0.0.1"),
+        ):
+            with self.assertRaises(net.AddressError) as caught:
+                await net.resolve_public("mixed.example")
+        self.assertEqual(caught.exception.code, "not_public")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -22,8 +22,10 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 import httpx
 import idna
@@ -33,6 +35,11 @@ DEFAULT_TIMEOUT = 10.0
 PROBE_TIMEOUT = 5.0
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 PROBE_MAX_BYTES = 64 * 1024
+MAX_DNS_LOOKUPS = 4
+MAX_ADDRESS_ATTEMPTS = 3
+
+_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=MAX_DNS_LOOKUPS, thread_name_prefix="open-connectors-dns")
+_DNS_LIMITERS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 
 
 class AddressError(ValueError):
@@ -135,11 +142,25 @@ def _is_ip_literal(host: str) -> bool:
 async def resolve_public(host: str) -> list[str]:
     """Resolve ``host`` and return its addresses, or refuse if any is not public."""
     loop = asyncio.get_running_loop()
+    limiter = _DNS_LIMITERS.get(loop)
+    if limiter is None:
+        limiter = asyncio.Semaphore(MAX_DNS_LOOKUPS)
+        _DNS_LIMITERS[loop] = limiter
     try:
-        infos = await asyncio.wait_for(
-            loop.run_in_executor(None, lambda: socket.getaddrinfo(host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)),
-            timeout=PROBE_TIMEOUT,
+        await asyncio.wait_for(limiter.acquire(), timeout=PROBE_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise AddressError("not_found") from None
+    try:
+        lookup = loop.run_in_executor(
+            _DNS_EXECUTOR,
+            lambda: socket.getaddrinfo(host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM),
         )
+    except Exception:
+        limiter.release()
+        raise
+    lookup.add_done_callback(lambda _finished: limiter.release())
+    try:
+        infos = await asyncio.wait_for(asyncio.shield(lookup), timeout=PROBE_TIMEOUT)
     except (socket.gaierror, asyncio.TimeoutError, UnicodeError):
         raise AddressError("not_found") from None
     ips = list(dict.fromkeys(info[4][0] for info in infos))
@@ -147,7 +168,7 @@ async def resolve_public(host: str) -> list[str]:
         raise AddressError("not_found")
     if not all(is_ip_allowed(ip) for ip in ips):
         raise AddressError("not_public")
-    return ips
+    return ips[:MAX_ADDRESS_ATTEMPTS]
 
 
 class PinnedTransport(httpx.AsyncBaseTransport):
