@@ -5,6 +5,7 @@ nothing (write keys, confirmations, the search lock) shared between two people's
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -12,8 +13,10 @@ import tempfile
 import unittest
 from io import BytesIO
 
+import httpx
 from fastmcp import Client
 
+from open_connectors import net
 from open_connectors.apps.nextcloud import tools
 from open_connectors.oauth.server import CURRENT
 from open_connectors.store import Connection
@@ -79,6 +82,25 @@ class NextcloudTools(unittest.IsolatedAsyncioTestCase):
         txt = json.loads(await tools.nextcloud_read(tools.ReadInput(path="Projects/notes.txt")))
         self.assertEqual(txt["text"], "hello world\n\nbye")
         self.assertFalse(txt["truncated"])
+
+    async def test_document_download_refuses_encoded_replies_before_decoding(self):
+        plain = b"x" * 2_000_000
+        for encoding, body in (
+            ("gzip", gzip.compress(plain)),
+            ("gzip, gzip", gzip.compress(gzip.compress(b"stacked-ok"))),
+        ):
+            with self.subTest(encoding=encoding):
+                async def answer(request: httpx.Request, *, encoded=encoding, content=body) -> httpx.Response:
+                    return httpx.Response(
+                        200,
+                        headers={"Content-Encoding": encoded, "Content-Type": "text/plain"},
+                        content=content,
+                        request=request,
+                    )
+
+                tools.TRANSPORT = httpx.MockTransport(answer)
+                with self.assertRaises(ValueError):
+                    await tools._fetch_document("Projects/compressed.txt")
 
     async def test_write_with_idempotency(self):
         params = tools.WriteInput(path="Projects/out.txt", content="v1", idempotency_key="k-1")

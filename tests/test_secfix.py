@@ -203,6 +203,11 @@ class SharedSecurity(unittest.IsolatedAsyncioTestCase):
         response = httpx.Response(200, content=b"small answer")
         self.assertEqual(await net.read_capped(response, 1024), b"small answer")
 
+    async def test_http_reader_caps_unencoded_buffered_replies(self):
+        response = httpx.Response(200, content=b"too long")
+        with self.assertRaises(net.AddressError):
+            await net.read_capped(response, 4)
+
     async def test_http_deadline_includes_response_headers(self):
         with self.assertRaises(httpx.TimeoutException):
             async with net.client_for(timeout=0.01, transport=_SlowHeadersTransport()) as client:

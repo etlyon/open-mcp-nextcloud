@@ -503,20 +503,19 @@ def _extract_document(data: bytes, path: str, content_type: str | None, max_char
 
 
 async def _fetch_document(path: str) -> tuple[bytes, str | None]:
-    chunks: list[bytes] = []
-    received = 0
     async with _client(timeout=90.0) as client:
         async with client.stream("GET", _url(path)) as response:
             response.raise_for_status()
             content_length = response.headers.get("Content-Length")
             if content_length and content_length.isdigit() and int(content_length) > MAX_DOWNLOAD_BYTES:
                 raise ValueError(f"Document exceeds the {MAX_DOWNLOAD_BYTES:,}-byte download limit.")
-            async for chunk in response.aiter_bytes():
-                received += len(chunk)
-                if received > MAX_DOWNLOAD_BYTES:
-                    raise ValueError(f"Document exceeds the {MAX_DOWNLOAD_BYTES:,}-byte download limit.")
-                chunks.append(chunk)
-            return b"".join(chunks), response.headers.get("Content-Type")
+            try:
+                body = await net.read_capped(response, MAX_DOWNLOAD_BYTES)
+            except net.AddressError:
+                raise ValueError(
+                    f"Document exceeds the {MAX_DOWNLOAD_BYTES:,}-byte download limit."
+                ) from None
+            return body, response.headers.get("Content-Type")
 
 
 # --- Inputs: only paths on the person's own Nextcloud, and content as text or bytes ---
