@@ -39,7 +39,9 @@ case "$*" in
     done
     if [ -f "$S/pull-fails" ] && grep -q 'caddy:next@sha256:' "$compose"; then exit 1; fi ;;
   "compose stop"*) echo stopped >"$S/state" ;;
-  "compose create"*) image >"$S/image"; echo stopped >"$S/state" ;;
+  "compose create"*)
+    if [ -f "$S/fail-next-candidate-container" ]; then rm "$S/fail-next-candidate-container"; exit 1; fi
+    image >"$S/image"; echo stopped >"$S/state" ;;
   "compose ps -q connector"*) [ "$(cat "$S/state" 2>/dev/null)" = running ] && echo id ;;
   "compose ps -q caddy"*) [ -f "$S/proxy-running" ] && echo proxy-id ;;
   "compose ps -aq"*) [ ! -f "$S/image" ] || { echo id; [ ! -f "$S/oneoff" ] || echo run-id; } ;;
@@ -54,7 +56,9 @@ case "$*" in
     cp Caddyfile "$S/proxy-file"
     n=0; [ ! -f "$S/proxy-reloads" ] || read -r n <"$S/proxy-reloads"
     echo $((n + 1)) >"$S/proxy-reloads" ;;
-  "compose up"*) image >"$S/image"; echo running >"$S/state"
+  "compose up"*)
+    if [ -f "$S/fail-next-candidate-container" ]; then rm "$S/fail-next-candidate-container"; exit 1; fi
+    image >"$S/image"; echo running >"$S/state"
     if [ "$(image)" = b ]; then echo broken >"$S/volume/people"; echo x >"$S/volume/new-file"; [ ! -f "$S/add-oneoff" ] || touch "$S/oneoff"; fi ;;
   *) echo "docker $*: not expected" >&2; exit 1 ;;
 esac
@@ -463,6 +467,37 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.s / "image").read_text().strip(), "c")
         self.assertEqual((self.s / "state").read_text().strip(), "stopped")
         self.assertIn("left the connector stopped", run.stdout)
+        self.assertFalse((self.home / "before-update").exists())
+
+    def test_a_stopped_connector_keeps_its_release_when_the_next_one_fails_its_check(self):
+        self.tree("b")
+        (self.s / "state").write_text("stopped\n")
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual((self.home / ".installed").read_text().strip(), "v0.2.1")
+        self.assertEqual((self.home / "MARK").read_text(), "v0.2.1")
+        self.assertEqual((self.s / "image").read_text().strip(), "a")
+        self.assertEqual((self.s / "state").read_text().strip(), "stopped")
+        self.assertEqual((self.home / ".failed").read_text().strip(), "v0.2.2")
+        self.assertIn("v0.2.1 is back and stopped", run.stdout)
+        self.assertFalse((self.home / "before-update").exists())
+
+    def test_a_stopped_connector_is_restored_when_its_new_container_cannot_be_created(self):
+        self.tree()
+        (self.s / "state").write_text("stopped\n")
+        (self.s / "fail-next-candidate-container").touch()
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual((self.home / ".installed").read_text().strip(), "v0.2.1")
+        self.assertEqual((self.home / "MARK").read_text(), "v0.2.1")
+        self.assertEqual((self.s / "image").read_text().strip(), "a")
+        self.assertEqual((self.s / "state").read_text().strip(), "stopped")
+        self.assertFalse((self.home / ".failed").exists())
+        self.assertIn("v0.2.1 is back and stopped", run.stdout)
         self.assertFalse((self.home / "before-update").exists())
 
     def proxy_release(self, image):

@@ -312,7 +312,7 @@ update() {
   left_stopped=0
   if git_ checkout -q "$commit" && files_changed=1 && set_env IMAGE "$image" &&
     { if was_running_before; then start && release_started=1 && reload_proxy_between "$(cat before-update/commit)" "$commit" && works;
-      else docker compose create --no-build --force-recreate connector && connector_stopped=0 && left_stopped=1 && reload_proxy_between "$(cat before-update/commit)" "$commit"; fi; }; then
+      else start && release_started=1 && reload_proxy_between "$(cat before-update/commit)" "$commit" && works && stop_connector && left_stopped=1; fi; }; then
     set_installed "$tag"
     end
     rm -f .failed
@@ -323,9 +323,14 @@ update() {
   fi
   if [ "$release_started" -eq 1 ]; then echo "$tag" >.failed; fi
   failure_line="restoring the version from before the update"
-  if back && works; then
+  if was_running_before; then restored_was_running=1; else restored_was_running=0; fi
+  if back && { [ "$restored_was_running" -eq 0 ] || works; }; then
     end
-    tell "The update to $tag failed its check. $now is back and answers."
+    if [ "$restored_was_running" -eq 1 ]; then
+      tell "The update to $tag failed its check. $now is back and answers."
+    else
+      tell "The update to $tag failed. $now is back and stopped as it was."
+    fi
     if [ "$tag" != "$latest_tag" ]; then update; return; fi
   else
     tell "The update to $tag failed, and $now does not answer either. The copy of its data is in before-update. Look at: docker compose logs"
