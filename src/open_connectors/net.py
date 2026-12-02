@@ -135,7 +135,7 @@ def _is_ip_literal(host: str) -> bool:
     try:
         socket.inet_aton(candidate)
         return True
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
 
 

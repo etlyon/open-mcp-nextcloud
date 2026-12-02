@@ -172,7 +172,8 @@ def known_assistant(settings: Settings, client: ClientInfo, redirect_uri: str) -
     A CIMD host matches a listed host by equality only. ``evil.claude.ai`` is not ``claude.ai``.
     """
     if client.kind == "cimd":
-        host = (urlsplit(client.client_id).hostname or "").lower()
+        parts = _plain(client.client_id)
+        host = (parts.hostname or "").lower() if parts is not None else ""
         for assistant in settings.assistants:
             if host and any(host == h for h in assistant.cimd_hosts):
                 if is_loopback(redirect_uri) and not assistant.loopback:
@@ -203,7 +204,8 @@ def is_cimd_client_id(client_id: str) -> bool:
 
 def cimd_host_listed(settings: Settings, client_id: str) -> bool:
     """Whether a metadata-document address names an operator-listed assistant host."""
-    host = (urlsplit(client_id).hostname or "").lower()
+    parts = _plain(client_id)
+    host = (parts.hostname or "").lower() if parts is not None else ""
     return bool(host and any(host == listed for assistant in settings.assistants for listed in assistant.cimd_hosts))
 
 
@@ -215,11 +217,12 @@ async def _fetch_cimd(client_id: str, settings: Settings) -> dict[str, Any]:
                 body = await net.read_capped(response, CIMD_MAX_BYTES)
                 if response.status_code != 200:
                     raise ClientError("invalid_client", "the client metadata document could not be fetched")
-    except (net.AddressError, httpx.TransportError):
+    except (net.AddressError, httpx.TransportError, httpx.InvalidURL, httpx.DecodingError,
+            UnicodeError, ValueError, TypeError, RecursionError):
         raise ClientError("invalid_client", "the client metadata document could not be fetched") from None
     try:
         doc = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise ClientError("invalid_client", "the client metadata document is not JSON") from None
     if not isinstance(doc, dict) or doc.get("client_id") != client_id:
         raise ClientError("invalid_client", "the client metadata document does not name itself")

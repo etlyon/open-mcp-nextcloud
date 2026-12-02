@@ -25,9 +25,11 @@ import logging
 import secrets
 import time
 from collections import defaultdict, deque
+from functools import wraps
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 
+import httpx
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -161,6 +163,14 @@ def client_ip(request: Request) -> str:
 
 def _b64url_sha256(value: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(value.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+
+def _text_equal(left: object, right: object) -> bool:
+    """Constant-time equality for protocol text; malformed Unicode is never equal."""
+    try:
+        return hmac.compare_digest(str(left), str(right))
+    except (TypeError, UnicodeError):
+        return False
 
 
 def _with_params(uri: str, params: dict[str, str | None]) -> str:
@@ -417,7 +427,7 @@ class AuthServer:
             form = await _form_body(request)
         except RequestBodyRefused as exc:
             return self._error_page(request, "bad_request", exc.status_code)
-        if not hmac.compare_digest(str(form.get("csrf", "")), flow.get("csrf", "")):
+        if not _text_equal(form.get("csrf", ""), flow.get("csrf", "")):
             return self._error_page(request, "expired", 400)
         return flow_id, flow, cookie_key, form
 
@@ -646,6 +656,9 @@ class AuthServer:
         except (net.AddressError, self.app.CheckError) as exc:
             flow["error_detail"] = getattr(exc, "detail", "") or ""
             return self._render(request, flow_id, flow, error=exc.code, value=typed, status=400)
+        except (httpx.InvalidURL, httpx.DecodingError, UnicodeError, ValueError, TypeError, RecursionError):
+            flow["error_detail"] = ""
+            return self._render(request, flow_id, flow, error="invalid", value=typed, status=400)
         fixed = flow.get("fixed_host")
         if fixed and server.origin.host != fixed:
             flow["error_detail"] = fixed
@@ -774,6 +787,8 @@ class AuthServer:
         name = request.path_params.get("name", "")
         if not root or not name or ".." in name.split("/") or name.startswith("/"):
             return Response(status_code=404)
+        if any(not character.isprintable() for character in name):
+            return Response(status_code=400)
         path = (root / name).resolve()
         kind = self.BRAND_TYPES.get(path.suffix.lower())
         if not kind or not path.is_file() or root.resolve() not in path.parents:
@@ -894,22 +909,38 @@ class AuthServer:
         LOG.info("disconnect hook app=%s removed=%s", self.app.NAME, "yes" if done else "no")
 
     # ------------------------------------------------------------------ routes
+    def _guarded(self, endpoint: Callable[[Request], Awaitable[Response]], kind: str) -> Callable[[Request], Awaitable[Response]]:
+        """Last public-input boundary: one short log line, never a traceback response."""
+        @wraps(endpoint)
+        async def guarded(request: Request) -> Response:
+            try:
+                return await endpoint(request)
+            except Exception as exc:
+                LOG.warning("malformed request refused app=%s path=%s error=%s", self.app.NAME,
+                            request.scope.get("path", ""), type(exc).__name__)
+                if kind == "register":
+                    return self._reg_error("invalid_client_metadata", "request was refused")
+                if kind == "token":
+                    return self._token_error("invalid_request")
+                return self._error_page(request, "bad_request")
+        return guarded
+
     def routes(self) -> list[Route]:
         return [
-            Route("/.well-known/oauth-authorization-server", self.as_metadata_route, methods=["GET"]),
-            Route("/.well-known/oauth-protected-resource", self.prm_route, methods=["GET"]),
-            Route("/.well-known/oauth-protected-resource/{rest:path}", self.prm_route, methods=["GET"]),
-            Route("/register", self.register, methods=["POST"]),
-            Route("/authorize", self.authorize, methods=["GET"]),
-            Route("/token", self.token, methods=["POST"]),
-            Route("/revoke", self.revoke, methods=["POST"]),
-            Route("/brand/{name:path}", self.brand_file, methods=["GET"]),
-            Route("/connect/{flow_id}", self.page, methods=["GET"]),
-            Route("/connect/{flow_id}/server", self.post_server, methods=["POST"]),
-            Route("/connect/{flow_id}/key", self.post_key, methods=["POST"]),
-            Route("/connect/{flow_id}/allow", self.post_allow, methods=["POST"]),
-            Route("/connect/{flow_id}/change", self.post_change, methods=["POST"]),
-            Route("/connect/{flow_id}/cancel", self.post_cancel, methods=["POST"]),
+            Route("/.well-known/oauth-authorization-server", self._guarded(self.as_metadata_route, "page"), methods=["GET"]),
+            Route("/.well-known/oauth-protected-resource", self._guarded(self.prm_route, "page"), methods=["GET"]),
+            Route("/.well-known/oauth-protected-resource/{rest:path}", self._guarded(self.prm_route, "page"), methods=["GET"]),
+            Route("/register", self._guarded(self.register, "register"), methods=["POST"]),
+            Route("/authorize", self._guarded(self.authorize, "page"), methods=["GET"]),
+            Route("/token", self._guarded(self.token, "token"), methods=["POST"]),
+            Route("/revoke", self._guarded(self.revoke, "token"), methods=["POST"]),
+            Route("/brand/{name:path}", self._guarded(self.brand_file, "page"), methods=["GET"]),
+            Route("/connect/{flow_id}", self._guarded(self.page, "page"), methods=["GET"]),
+            Route("/connect/{flow_id}/server", self._guarded(self.post_server, "page"), methods=["POST"]),
+            Route("/connect/{flow_id}/key", self._guarded(self.post_key, "page"), methods=["POST"]),
+            Route("/connect/{flow_id}/allow", self._guarded(self.post_allow, "page"), methods=["POST"]),
+            Route("/connect/{flow_id}/change", self._guarded(self.post_change, "page"), methods=["POST"]),
+            Route("/connect/{flow_id}/cancel", self._guarded(self.post_cancel, "page"), methods=["POST"]),
         ]
 
 
