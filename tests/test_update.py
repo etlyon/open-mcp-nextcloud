@@ -31,6 +31,13 @@ export PATH=$REAL
 image() { sed -n 's/^IMAGE=.*@sha256:\(.\).*/\1/p' .env; }
 case "$*" in
   pull*) ;;
+  "compose --project-directory "*" pull"*)
+    compose=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = -f ]; then compose=$2; break; fi
+      shift
+    done
+    if [ -f "$S/pull-fails" ] && grep -q 'caddy:next@sha256:' "$compose"; then exit 1; fi ;;
   "compose stop"*) echo stopped >"$S/state" ;;
   "compose create"*) image >"$S/image"; echo stopped >"$S/state" ;;
   "compose ps -aq"*) [ ! -f "$S/image" ] || { echo id; [ ! -f "$S/oneoff" ] || echo run-id; } ;;
@@ -87,6 +94,7 @@ class UpdateTests(unittest.TestCase):
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout
         git("init", "-q", "-b", "main")
         shutil.copy(ROOT / "update.sh", s / f"x/{NAME}")
+        shutil.copy(ROOT / "compose.yaml", s / f"x/{NAME}")
         (s / f"x/{NAME}/release-key").write_text(self.key("the"))
         for n, letter in enumerate(("a", second, "d"), 1):
             tag = f"v0.2.{n}"
@@ -345,6 +353,59 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("changed by hand", run.stdout)
         self.assertEqual((self.home / "MARK").read_text(), "by hand")
         self.assertEqual((self.s / "state").read_text().strip(), "running")
+
+    def test_an_untracked_release_path_is_refused_before_the_connector_stops(self):
+        self.tree()
+        self.latest("v0.2.3")
+        self.assertEqual(self.run_().returncode, 0)
+        self.is_on("v0.2.3", "d")
+        source = self.s / f"x/{NAME}"
+        (source / "operator-note").write_text("release file\n")
+        self.git("add", "operator-note")
+        self.git("commit", "-qm", "v0.2.4")
+        self.git("tag", "v0.2.4")
+        self.publish("v0.2.4", "e")
+        self.latest("v0.2.4")
+        (self.home / "operator-note").write_text("operator file\n")
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("untracked", run.stdout.lower())
+        self.assertEqual((self.home / "operator-note").read_text(), "operator file\n")
+        self.is_on("v0.2.3", "d", run.stdout + run.stderr)
+        self.assertFalse((self.home / ".failed").exists())
+        self.assertFalse([step for step in self.steps() if step.startswith("docker compose stop")])
+
+    def test_every_signed_compose_image_is_fetched_before_the_connector_stops(self):
+        self.tree()
+        self.latest("v0.2.3")
+        self.assertEqual(self.run_().returncode, 0)
+        self.is_on("v0.2.3", "d")
+        source = self.s / f"x/{NAME}"
+        compose = source / "compose.yaml"
+        compose.write_text(compose.read_text().replace("caddy:2@sha256:", "caddy:next@sha256:"))
+        self.git("commit", "-qam", "v0.2.4")
+        self.git("tag", "v0.2.4")
+        self.publish("v0.2.4", "e")
+        self.latest("v0.2.4")
+        (self.s / "pull-fails").touch()
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("images of v0.2.4 cannot be fetched", run.stdout)
+        self.is_on("v0.2.3", "d", run.stdout + run.stderr)
+        self.assertFalse((self.home / ".failed").exists())
+        self.assertFalse([step for step in self.steps() if step.startswith("docker compose stop")])
+
+    def test_a_release_is_held_only_after_it_runs_and_fails_its_answer_check(self):
+        self.tree("b")
+
+        run = self.run_()
+
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual((self.home / ".failed").read_text().strip(), "v0.2.2")
 
     def test_a_kill_before_anything_changed_does_not_leave_it_stopped(self):
         stop = self.step_of("docker compose stop", "c")

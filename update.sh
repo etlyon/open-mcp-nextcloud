@@ -220,7 +220,27 @@ update() {
     tell "The files of $tag are not the signed ones. Nothing was changed."
     exit 1
   fi
-  docker pull -q "$image" >/dev/null || { tell "The image of $tag cannot be fetched. Nothing was changed."; exit 1; }
+  if [ "$now" != none ] && ! git_ diff --quiet HEAD; then
+    tell "Files of this folder were changed by hand (see: git status), so $tag was not taken. Own settings belong in .env, connector.toml and compose.override.yaml."
+    exit 1
+  fi
+  checkout_problem=$(git_ read-tree -m -u -n HEAD "$commit" 2>&1) || {
+    tell "The files of $tag would replace an untracked path, so nothing was changed. Git said: $checkout_problem"
+    exit 1
+  }
+  next_compose=$(git_ rev-parse --git-path open-mcp-next-compose)
+  rm -f "$next_compose"
+  if ! git_ show "$commit:compose.yaml" >"$next_compose"; then
+    rm -f "$next_compose"
+    tell "The signed Compose file of $tag cannot be read. Nothing was changed."
+    exit 1
+  fi
+  if ! IMAGE="$image" docker compose --project-directory "$PWD" -f "$next_compose" --profile '*' pull; then
+    rm -f "$next_compose"
+    tell "The images of $tag cannot be fetched. Nothing was changed."
+    exit 1
+  fi
+  rm -f "$next_compose"
 
   adopting=0
   if [ "$now" = none ] && has_existing_install; then adopting=1; fi
@@ -239,10 +259,6 @@ update() {
     exit 1
   fi
 
-  if ! git_ diff --quiet HEAD; then
-    tell "Files of this folder were changed by hand (see: git status), so $tag was not taken. Own settings belong in .env, connector.toml and compose.override.yaml."
-    exit 1
-  fi
   failure_line="creating the before-update copy"
   mkdir -m 700 before-update
   mkdir -m 700 before-update/data
@@ -271,7 +287,8 @@ update() {
   sync
   echo "$tag" >before-update/running
   failure_line="putting the signed files in place"
-  if git_ checkout -q "$commit" && files_changed=1 && set_env IMAGE "$image" && start && works; then
+  release_started=0
+  if git_ checkout -q "$commit" && files_changed=1 && set_env IMAGE "$image" && start && release_started=1 && works; then
     set_installed "$tag"
     end
     rm -f .failed
@@ -279,7 +296,7 @@ update() {
     if [ "$tag" != "$latest_tag" ]; then update; fi
     return
   fi
-  echo "$tag" >.failed
+  if [ "$release_started" -eq 1 ]; then echo "$tag" >.failed; fi
   failure_line="restoring the version from before the update"
   if back && works; then
     end
