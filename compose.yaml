@@ -6,6 +6,12 @@ services:
     command: ["--config", "/config/connector.toml", "--forwarded-allow-ips", "${SUBNET:-172.31.120}.1,${SUBNET:-172.31.120}.2"]
     restart: unless-stopped
     mem_limit: 512m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "127.0.0.1:8120:8000"
     volumes:
@@ -30,6 +36,13 @@ services:
     profiles: ["caddy"]
     image: caddy:2@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
     restart: unless-stopped
+    mem_limit: 256m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "443:443"
     environment:
