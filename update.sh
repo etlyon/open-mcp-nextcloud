@@ -220,7 +220,9 @@ update() {
     tell "The files of $tag are not the signed ones. Nothing was changed."
     exit 1
   fi
-  if [ "$now" != none ] && ! git_ diff --quiet HEAD; then
+  adopting=0
+  if [ "$now" = none ] && has_existing_install; then adopting=1; fi
+  if { [ "$now" != none ] || [ "$adopting" -eq 1 ]; } && ! git_ diff --quiet HEAD; then
     tell "Files of this folder were changed by hand (see: git status), so $tag was not taken. Own settings belong in .env, connector.toml and compose.override.yaml."
     exit 1
   fi
@@ -242,8 +244,6 @@ update() {
   fi
   rm -f "$next_compose"
 
-  adopting=0
-  if [ "$now" = none ] && has_existing_install; then adopting=1; fi
   if [ "$now" = none ] && [ "$adopting" -eq 0 ]; then
     failure_line="putting the first signed files in place"
     git_ checkout -q "$commit" || { tell "The files of $tag cannot be put in place."; exit 1; }
