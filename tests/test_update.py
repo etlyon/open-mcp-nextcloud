@@ -22,7 +22,8 @@ run() { if [ -x "$S/fake/$name" ]; then "$S/fake/$name" "$@"; else PATH=$REAL "$
 [ "$FAIL" = "" ] || case "$name $*" in $FAIL) exit "${FAIL_CODE:-1}" ;; esac
 [ "$n" = "$AT" ] || { run "$@"; exit; }
 case "$MODE$name" in after*) run "$@" ;; halfrm) PATH=$REAL rm -rf before-update/data/* before-update/commit ;;
-  halfgit) echo half >MARK; echo lock >.git/index.lock ;; esac
+  halfgit) echo half >MARK; echo lock >.git/index.lock ;;
+  term*) kill -TERM "$(cat "$S/pid")"; exit 1 ;; esac
 read -r pid <"$S/pid"; kill -9 "$pid"; exit 1
 """
 DOCKER = r"""#!/bin/sh
@@ -32,13 +33,16 @@ case "$*" in
   pull*) ;;
   "compose stop"*) echo stopped >"$S/state" ;;
   "compose create"*) image >"$S/image"; echo stopped >"$S/state" ;;
-  "compose ps -aq"*) [ ! -f "$S/image" ] || echo id ;;
+  "compose ps -aq"*) [ ! -f "$S/image" ] || { echo id; [ ! -f "$S/oneoff" ] || echo run-id; } ;;
+  "compose cp connector:/data/. before-update/data/"*) cp -a "$S/volume/." before-update/data/ ;;
+  "compose cp before-update/data/. connector:/data/"*) cp -a before-update/data/. "$S/volume/" ;;
   "volume inspect "*) [ -f "$S/volume-exists" ] ;;
   "compose run"*) rm -rf "$S/volume"; mkdir "$S/volume" ;;
   "cp -a id:/data "*) cp -a "$S/volume" "$4" ;;
-  "cp -a "*) cp -a "$3" "$S/volume/" ;;
+  "cp -a "*) case "${3-}${4-}" in *'
+'*) exit 1 ;; esac; cp -a "$3" "$S/volume/" ;;
   "compose up"*) image >"$S/image"; echo running >"$S/state"
-    if [ "$(image)" = b ]; then echo broken >"$S/volume/people"; echo x >"$S/volume/new-file"; fi ;;
+    if [ "$(image)" = b ]; then echo broken >"$S/volume/people"; echo x >"$S/volume/new-file"; [ ! -f "$S/add-oneoff" ] || touch "$S/oneoff"; fi ;;
   *) echo "docker $*: not expected" >&2; exit 1 ;;
 esac
 """
@@ -274,7 +278,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_the_copy_of_the_data_stays_until_it_is_back(self):
         up = self.step_of("docker compose up")
-        for step in ("docker cp -a before-update/data/. id:/data/", "docker compose create *", "docker compose run *"):
+        for step in ("docker compose cp before-update/data/. connector:/data/", "docker compose create *", "docker compose run *"):
             for first in (None, (up, "after")):              # in the update itself, and in the run after a killed one
                 with self.subTest(fails=step, after_a_kill=bool(first)):
                     self.tree("b")
@@ -311,6 +315,21 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.s / "state").read_text().strip(), "stopped")
         self.run_(fail="curl *latest*")                      # the release page does not answer
         self.assertEqual((self.s / "state").read_text().strip(), "running")
+
+    def test_a_failed_update_restores_data_with_a_helper_container_present(self):
+        self.tree("b")
+        (self.s / "add-oneoff").touch()
+        run = self.run_()
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.is_on("v0.2.1", "a", run.stdout + run.stderr)
+
+    def test_an_interrupted_file_change_restores_the_running_connector(self):
+        up = self.step_of("docker compose up", "b")
+        self.tree("b")
+        run = self.run_(up, "term")
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.is_on("v0.2.1", "a", run.stdout + run.stderr)
+        self.assertIn("OnBootSec=", SCRIPT)
 
     def test_an_existing_install_without_a_marker_is_copied_before_update(self):
         for shape in ("container", "volume"):

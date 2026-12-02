@@ -16,14 +16,20 @@ cd "$(dirname "$0")"
 failure_told=0
 connector_stopped=0
 files_changed=0
+interrupted=0
 failure_line="starting the update"
 
 on_exit() {
   status=$1
-  trap - EXIT
+  trap - EXIT HUP INT TERM
   [ "$status" -ne 0 ] || return 0
   restarted=""
-  if [ "$connector_stopped" -eq 1 ] && [ "$files_changed" -eq 0 ]; then
+  if [ "$connector_stopped" -eq 1 ] && [ "$interrupted" -eq 1 ] && [ "$files_changed" -eq 1 ] && [ -e before-update/running ]; then
+    if back >/dev/null 2>&1 && works >/dev/null 2>&1; then
+      end
+      restarted=" The version from before the update was restored and started again."
+    fi
+  elif [ "$connector_stopped" -eq 1 ] && [ "$files_changed" -eq 0 ]; then
     if start >/dev/null 2>&1; then restarted=" The unchanged connector was started again."; fi
   fi
   if [ "$failure_told" -eq 0 ]; then
@@ -32,6 +38,7 @@ on_exit() {
   exit "$status"
 }
 trap 'on_exit "$?"' EXIT
+trap 'interrupted=1; exit 1' HUP INT TERM
 
 main() {
   case "${1:-}" in
@@ -127,7 +134,7 @@ back() {
     cp -p before-update/env .env &&
     docker compose create --no-build --force-recreate connector &&
     empty_data &&
-    docker cp -a before-update/data/. "$(docker compose ps -aq connector):/data/" &&
+    docker compose cp before-update/data/. connector:/data/ &&
     start
 }
 
@@ -217,6 +224,7 @@ update() {
   fi
   failure_line="creating the before-update copy"
   mkdir -m 700 before-update
+  mkdir -m 700 before-update/data
   git_ rev-parse HEAD >before-update/commit
   cp -p .env before-update/env
   if [ "$adopting" -eq 1 ] && [ -z "$(docker compose ps -aq connector 2>/dev/null || true)" ]; then
@@ -232,7 +240,7 @@ update() {
     tell "The data could not be copied aside before $tag. $now goes on."
     exit 1
   fi
-  if ! docker cp -a "$(docker compose ps -aq connector):/data" before-update/data; then
+  if ! docker compose cp connector:/data/. before-update/data/; then
     start || true
     end
     tell "The data could not be copied aside before $tag. $now goes on."
@@ -281,6 +289,7 @@ EOF
 Description=Weekly check of $NAME
 
 [Timer]
+OnBootSec=5min
 OnCalendar=weekly
 RandomizedDelaySec=12h
 Persistent=true
