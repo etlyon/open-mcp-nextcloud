@@ -198,6 +198,7 @@ class AuthServer:
         self.app = app
         self.limits = RateLimiter()
         self._waiting: dict[str, dict[str, float]] = {}     # server host -> {sign-in: last refresh}
+        self._polls_in_flight: set[str] = set()
 
     # ------------------------------------------------------------------ resources
     def parse_resource(self, resource: str) -> tuple[bool, str | None]:
@@ -519,6 +520,8 @@ class AuthServer:
             response.set_cookie(self._cookie_name(flow_id), cookie_key, max_age=keep, path="/", secure=True,
                                 httponly=True, samesite="lax")
             return response
+        if flow_id in self._polls_in_flight:
+            return self._render(request, flow_id, flow)
         if now - float(login.get("started", 0)) > float(getattr(self.app, "LOGIN_FLOW_SECONDS", 20 * 60)):
             flow["login"] = None                     # Try again starts a new login flow
             self._stop_waiting(host, flow_id)
@@ -528,6 +531,7 @@ class AuthServer:
             return self._render(request, flow_id, flow)
         login["polled"] = now
         self.store.update_flow(flow_id, flow)
+        self._polls_in_flight.add(flow_id)
         try:
             poll_token = self.store.open_flow_value(flow_id, cookie_key, login.get("poll", ""))["poll_token"]
             granted = await self.app.poll_login(flow["server_url"], poll_token, denied_hosts=self._denied)
@@ -537,6 +541,8 @@ class AuthServer:
             flow["error_detail"] = getattr(exc, "detail", "") or ""
             self.store.update_flow(flow_id, flow)
             return self._failed(request, flow_id, flow, getattr(exc, "code", "login_failed"))
+        finally:
+            self._polls_in_flight.discard(flow_id)
         if granted is None:
             return self._render(request, flow_id, flow)  # still waiting
         login_name, key = granted

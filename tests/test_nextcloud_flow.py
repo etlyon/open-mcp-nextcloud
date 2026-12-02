@@ -6,6 +6,7 @@ The person's Nextcloud is the in-process fake in tests/fake_nextcloud.py (no net
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import html as htmllib
@@ -14,8 +15,10 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -184,6 +187,39 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(FAKE.deleted, granted)
         self.assertEqual(self.mcp(tok["access_token"], "tools/list", rid=5).status_code, 401)
+
+    def test_one_sign_in_has_only_one_poll_in_flight(self):
+        client_id = self.register()
+        _, path, _ = self.to_key_step(client_id)
+        self.client.get(path)                                  # starts the app's login flow
+        started = threading.Event()
+        release = threading.Event()
+        calls = 0
+        original = self.application.auth.app.poll_login
+
+        async def slow_poll(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                await asyncio.to_thread(release.wait)
+            return None
+
+        self.application.auth.app.poll_login = slow_poll
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first = pool.submit(self.client.get, path)
+                try:
+                    self.assertTrue(started.wait(2), "the first poll did not start")
+                    second = self.client.get(path)
+                    self.assertEqual(second.status_code, 200)
+                    self.assertEqual(calls, 1)
+                finally:
+                    release.set()
+                    self.assertEqual(first.result(timeout=2).status_code, 200)
+        finally:
+            release.set()
+            self.application.auth.app.poll_login = original
 
     def test_revoke_goes_ahead_when_nextcloud_fails(self):
         client_id = self.register()
