@@ -27,7 +27,7 @@ import httpx
 
 from open_connectors import net
 from open_connectors.config import Assistant, Settings
-from open_connectors.store import Store
+from open_connectors.store import Store, StoreError
 
 CIMD_TTL = 60 * 60
 CIMD_MAX_BYTES = 16 * 1024
@@ -231,7 +231,10 @@ async def load_client(client_id: str, store: Store, settings: Settings) -> Clien
         if doc is None:
             doc = await _fetch_cimd(client_id, settings)
             doc = {**doc, "_fetched": time.time()}
-            store.save_client(client_id, "cimd", doc)
+            try:
+                store.save_client(client_id, "cimd", doc)
+            except StoreError:
+                raise ClientError("invalid_client", "the client metadata document could not be stored") from None
         methods = _auth_methods(doc)
         if "none" not in methods:
             raise ClientError("invalid_client", "this connector accepts metadata-document clients as public clients only")

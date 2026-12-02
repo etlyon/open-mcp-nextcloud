@@ -304,7 +304,10 @@ class AuthServer:
         secret = secrets.token_urlsafe(32) if method != "none" else None
         meta = {"redirect_uris": uris, "client_name": name, "application_type": app_type,
                 "token_endpoint_auth_method": method, "grant_types": grants, "response_types": ["code"]}
-        self.store.save_client(client_id, "dcr", meta, digest(secret) if secret else None)
+        try:
+            self.store.save_client(client_id, "dcr", meta, digest(secret) if secret else None)
+        except StoreError:
+            return self._reg_error("temporarily_unavailable", "client storage is full", 429)
         out = {"client_id": client_id, "client_id_issued_at": int(time.time()), **meta}
         if secret:
             out.update(client_secret=secret, client_secret_expires_at=0)

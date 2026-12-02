@@ -65,7 +65,7 @@ class Application:
             self._last_sweep = now
             removed = self.store.sweep()
             if removed:
-                logging.getLogger("open_connectors").info("sweep removed %d unusable connections", removed)
+                logging.getLogger("open_connectors").info("sweep removed %d expired or unused records", removed)
         await self.gate(scope, receive, send)
 
 

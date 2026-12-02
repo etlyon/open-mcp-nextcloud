@@ -98,6 +98,13 @@ CODE_SECONDS = 60
 ACCESS_SECONDS = 60 * 60
 REFRESH_SECONDS = 30 * 24 * 60 * 60
 WRAP_INFO = b"open-mcp-connectors/wrap/v1"
+CLIENT_METADATA_MAX_BYTES = 24 * 1024
+MAX_STORED_CLIENTS = 5000
+CLIENT_METADATA_FIELDS = {
+    "dcr": ("redirect_uris", "client_name", "application_type", "token_endpoint_auth_method"),
+    "cimd": ("redirect_uris", "client_name", "token_endpoint_auth_method",
+             "token_endpoint_auth_methods_supported", "_fetched"),
+}
 
 
 class StoreError(RuntimeError):
@@ -205,9 +212,25 @@ class Store:
 
     # ------------------------------------------------------------------ clients
     def save_client(self, client_id: str, kind: str, metadata: dict[str, Any], secret_hash: str | None = None) -> None:
+        fields = CLIENT_METADATA_FIELDS.get(kind)
+        if not fields or not client_id or len(client_id) > 2048 or not isinstance(metadata, dict):
+            raise StoreError("client metadata was refused")
+        kept = {field: metadata[field] for field in fields if field in metadata}
+        try:
+            encoded = json.dumps(kept, separators=(",", ":"), sort_keys=True)
+        except (TypeError, ValueError, RecursionError):
+            raise StoreError("client metadata was refused") from None
+        if len(encoded.encode("utf-8")) > CLIENT_METADATA_MAX_BYTES:
+            raise StoreError("client metadata was refused")
         with self._tx() as db:
-            db.execute("INSERT OR REPLACE INTO clients(client_id, kind, metadata, secret_hash, created) VALUES (?,?,?,?,?)",
-                       (client_id, kind, json.dumps(metadata, sort_keys=True), secret_hash, time.time()))
+            exists = db.execute("SELECT 1 FROM clients WHERE client_id=?", (client_id,)).fetchone()
+            if not exists and db.execute("SELECT COUNT(*) FROM clients").fetchone()[0] >= MAX_STORED_CLIENTS:
+                raise StoreError("client storage is full")
+            db.execute(
+                "INSERT INTO clients(client_id, kind, metadata, secret_hash, created) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(client_id) DO UPDATE SET kind=excluded.kind, metadata=excluded.metadata, "
+                "secret_hash=excluded.secret_hash, created=excluded.created",
+                (client_id, kind, encoded, secret_hash, time.time()))
 
     def get_client(self, client_id: str) -> tuple[str, dict[str, Any], str | None] | None:
         row = self._db.execute("SELECT kind, metadata, secret_hash FROM clients WHERE client_id=?", (client_id,)).fetchone()
@@ -417,16 +440,23 @@ class Store:
             db.execute("DELETE FROM connections WHERE conn_id=?", (conn_id,))
 
     def sweep(self) -> int:
-        """Drop expired flows, codes and tokens, then every connection no live code or token can open."""
+        """Drop expired grants, unusable connections and old clients no live sign-in still names."""
         now = time.time()
         with self._tx() as db:
             db.execute("DELETE FROM flows WHERE expires < ?", (now,))
             db.execute("DELETE FROM codes WHERE expires < ?", (now,))
             db.execute("DELETE FROM tokens WHERE expires < ?", (now,))
-            cur = db.execute(
+            connections = db.execute(
                 "DELETE FROM connections WHERE created < ? AND conn_id NOT IN (SELECT conn_id FROM tokens) "
                 "AND conn_id NOT IN (SELECT conn_id FROM codes)", (now - 2 * CODE_SECONDS,))
-            return cur.rowcount
+            clients = db.execute(
+                "DELETE FROM clients WHERE created < ? "
+                "AND NOT EXISTS (SELECT 1 FROM connections WHERE connections.client_id=clients.client_id) "
+                "AND NOT EXISTS (SELECT 1 FROM codes WHERE codes.client_id=clients.client_id) "
+                "AND NOT EXISTS (SELECT 1 FROM flows WHERE json_valid(flows.data) "
+                "AND json_extract(flows.data, '$.client_id')=clients.client_id)",
+                (now - FLOW_SECONDS,))
+            return connections.rowcount + clients.rowcount
 
     def close(self) -> None:
         self._db.close()
