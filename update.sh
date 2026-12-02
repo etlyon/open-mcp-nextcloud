@@ -13,6 +13,25 @@ APP=nextcloud
 PORT=8120
 NAME=open-mcp-$APP
 cd "$(dirname "$0")"
+failure_told=0
+connector_stopped=0
+files_changed=0
+failure_line="starting the update"
+
+on_exit() {
+  status=$1
+  trap - EXIT
+  [ "$status" -ne 0 ] || return 0
+  restarted=""
+  if [ "$connector_stopped" -eq 1 ] && [ "$files_changed" -eq 0 ]; then
+    if start >/dev/null 2>&1; then restarted=" The unchanged connector was started again."; fi
+  fi
+  if [ "$failure_told" -eq 0 ]; then
+    tell "Update stopped at line: $failure_line.$restarted"
+  fi
+  exit "$status"
+}
+trap 'on_exit "$?"' EXIT
 
 main() {
   case "${1:-}" in
@@ -27,20 +46,31 @@ main() {
 
 say() {
   echo "$1"
-  echo "$(date '+%Y-%m-%d %H:%M') $1" >>update.log
+  echo "$(date '+%Y-%m-%d %H:%M') $1" >>update.log || true
 }
 
 tell() {
-  say "$1"
+  failure_told=1
   if [ -x ./notify ]; then ./notify "$NAME: $1" || true; fi
+  say "$1" || true
 }
 
 git_() { git -c safe.directory="$PWD" "$@"; }
 
 set_env() {
-  touch .env
-  { grep -v "^$1=" .env || true; echo "$1=$2"; } >.env.new
-  mv .env.new .env
+  [ ! -L .env ] && { [ ! -e .env ] || [ -f .env ]; } || return 1
+  rm -f .env.new
+  if [ -e .env ]; then
+    cp -p .env .env.new || return
+  else
+    (umask 077; : >.env.new) || return
+  fi
+  status=0
+  if [ -e .env ]; then
+    LC_ALL=C grep -v "^$1=" .env >.env.new || status=$?
+  fi
+  [ "$status" -le 1 ] || return "$status"
+  printf '%s=%s\n' "$1" "$2" >>.env.new && mv .env.new .env
 }
 
 # healthz must answer, and /mcp without a sign-in must refuse.
@@ -57,7 +87,20 @@ works() {
   return 1
 }
 
-start() { docker compose up -d --no-build --remove-orphans; }
+start() {
+  docker compose up -d --no-build --remove-orphans || return
+  connector_stopped=0
+}
+
+stop_connector() {
+  docker compose stop connector || return
+  connector_stopped=1
+}
+
+has_existing_install() {
+  [ -n "$(docker compose ps -aq connector 2>/dev/null || true)" ] ||
+    docker volume inspect "${NAME}_connector-data" >/dev/null 2>&1
+}
 
 # before-update holds what an update changes. Its file "running" names the release being put in place: it is written
 # after the rest, and .installed naming that same release is what ends the update well.
@@ -77,9 +120,10 @@ set_installed() {
 
 # Everything as it was before: the files, the image and the data. The first step that fails ends it, and the copy stays.
 back() {
-  { docker compose stop connector || true; } &&
+  { stop_connector || true; } &&
     rm -f .git/index.lock &&
     git_ checkout -q -f "$(cat before-update/commit)" &&
+    files_changed=1 &&
     cp -p before-update/env .env &&
     docker compose create --no-build --force-recreate connector &&
     empty_data &&
@@ -112,6 +156,10 @@ signed() {
 
 update() {
   [ -f connector.toml ] || { echo "First copy config.example.toml to connector.toml and set public_url."; exit 1; }
+  [ ! -L .env ] && { [ ! -e .env ] || [ -f .env ]; } || {
+    tell ".env must be a regular file in this folder. Nothing was changed."
+    exit 1
+  }
   if [ -e before-update/running ] && [ "$(cat before-update/running)" != "$(installed)" ]; then
     say "The last update did not finish: going back first."
     back || { tell "Going back to $(installed) did not work. The copy of its data is in before-update. Look at: docker compose logs"; exit 1; }
@@ -146,15 +194,19 @@ update() {
   fi
   docker pull -q "$image" >/dev/null || { tell "The image of $tag cannot be fetched. Nothing was changed."; exit 1; }
 
-  if [ "$now" = none ]; then
+  adopting=0
+  if [ "$now" = none ] && has_existing_install; then adopting=1; fi
+  if [ "$now" = none ] && [ "$adopting" -eq 0 ]; then
+    failure_line="putting the first signed files in place"
     git_ checkout -q "$commit" || { tell "The files of $tag cannot be put in place."; exit 1; }
+    files_changed=1
     set_env IMAGE "$image"
     if start && works; then
       set_installed "$tag"
       say "Installed $tag."
       return
     fi
-    docker compose stop || true
+    if docker compose stop; then connector_stopped=1; fi
     tell "$tag was installed but does not answer. It is stopped. See: docker compose logs"
     exit 1
   fi
@@ -163,18 +215,34 @@ update() {
     tell "Files of this folder were changed by hand (see: git status), so $tag was not taken. Own settings belong in .env, connector.toml and compose.override.yaml."
     exit 1
   fi
+  failure_line="creating the before-update copy"
   mkdir -m 700 before-update
   git_ rev-parse HEAD >before-update/commit
   cp -p .env before-update/env
-  if ! docker compose stop connector || ! docker cp -a "$(docker compose ps -aq connector):/data" before-update/data; then
+  if [ "$adopting" -eq 1 ] && [ -z "$(docker compose ps -aq connector 2>/dev/null || true)" ]; then
+    docker compose create --no-build connector || {
+      end
+      tell "The existing data could not be opened before $tag. Nothing was changed."
+      exit 1
+    }
+  fi
+  if ! stop_connector; then
     start || true
     end
     tell "The data could not be copied aside before $tag. $now goes on."
     exit 1
   fi
+  if ! docker cp -a "$(docker compose ps -aq connector):/data" before-update/data; then
+    start || true
+    end
+    tell "The data could not be copied aside before $tag. $now goes on."
+    exit 1
+  fi
+  failure_line="syncing the before-update copy"
   sync
   echo "$tag" >before-update/running
-  if git_ checkout -q "$commit" && set_env IMAGE "$image" && start && works; then
+  failure_line="putting the signed files in place"
+  if git_ checkout -q "$commit" && files_changed=1 && set_env IMAGE "$image" && start && works; then
     set_installed "$tag"
     end
     rm -f .failed
@@ -182,6 +250,7 @@ update() {
     return
   fi
   echo "$tag" >.failed
+  failure_line="restoring the version from before the update"
   if back && works; then
     end
     tell "The update to $tag failed its check. $now is back and answers."
@@ -192,6 +261,12 @@ update() {
 }
 
 weekly() {
+  for control in . update.sh .git; do
+    if [ -L "$control" ] || [ "$(stat -c %u "$control" 2>/dev/null || echo not-root)" != 0 ]; then
+      tell "The update folder, update.sh and .git must be owned by root before the weekly check is installed."
+      exit 1
+    fi
+  done
   cat >"/etc/systemd/system/$NAME-update.service" <<EOF
 [Unit]
 Description=Bring $NAME to the latest stable release

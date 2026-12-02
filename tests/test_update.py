@@ -19,7 +19,7 @@ name=${0##*/}
 read -r n <"$S/n"; n=$((n + 1)); echo $n >"$S/n"
 echo "$n $name $*" >>"$S/log"
 run() { if [ -x "$S/fake/$name" ]; then "$S/fake/$name" "$@"; else PATH=$REAL "$name" "$@"; fi; }
-[ "$FAIL" = "" ] || case "$name $*" in $FAIL) exit 1 ;; esac
+[ "$FAIL" = "" ] || case "$name $*" in $FAIL) exit "${FAIL_CODE:-1}" ;; esac
 [ "$n" = "$AT" ] || { run "$@"; exit; }
 case "$MODE$name" in after*) run "$@" ;; halfrm) PATH=$REAL rm -rf before-update/data/* before-update/commit ;;
   halfgit) echo half >MARK; echo lock >.git/index.lock ;; esac
@@ -33,6 +33,7 @@ case "$*" in
   "compose stop"*) echo stopped >"$S/state" ;;
   "compose create"*) image >"$S/image"; echo stopped >"$S/state" ;;
   "compose ps -aq"*) [ ! -f "$S/image" ] || echo id ;;
+  "volume inspect "*) [ -f "$S/volume-exists" ] ;;
   "compose run"*) rm -rf "$S/volume"; mkdir "$S/volume" ;;
   "cp -a id:/data "*) cp -a "$S/volume" "$4" ;;
   "cp -a "*) cp -a "$3" "$S/volume/" ;;
@@ -76,7 +77,7 @@ class UpdateTests(unittest.TestCase):
         for path, text in ((s / "step", STEP), (s / "fake/docker", DOCKER), (s / "fake/curl", CURL), (s / "fake/sleep", "#!/bin/sh\n")):
             path.write_text(text)
             path.chmod(0o755)
-        for name in ("docker", "curl", "sleep", "git", "ssh-keygen", "rm", "cp", "mv", "cat", "touch", "mkdir", "sync"):
+        for name in ("docker", "curl", "sleep", "git", "ssh-keygen", "rm", "cp", "mv", "cat", "touch", "mkdir", "sync", "grep"):
             (s / "bin" / name).symlink_to(s / "step")
         git = self.git = lambda *a, cwd=s / f"x/{NAME}": subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout
@@ -110,12 +111,14 @@ class UpdateTests(unittest.TestCase):
     def latest(self, tag):
         (self.s / "latest").write_text(tag + "\n")
 
-    def run_(self, at=0, mode="", fail=""):
+    def run_(self, at=0, mode="", fail="", args=(), fail_code=1):
         (self.s / "n").write_text("0\n")
         (self.s / "log").write_text("")
         real = os.environ["PATH"]
-        env = dict(os.environ, S=str(self.s), REAL=real, PATH=f"{self.s}/bin:{real}", AT=str(at), MODE=mode, FAIL=fail, APP=APP)
-        run = subprocess.run(["/bin/sh", "-c", 'echo $$ >"$S/pid"; exec ./update.sh'], cwd=self.home, env=env, capture_output=True, text=True)
+        env = dict(os.environ, S=str(self.s), REAL=real, PATH=f"{self.s}/bin:{real}", AT=str(at), MODE=mode,
+                   FAIL=fail, FAIL_CODE=str(fail_code), APP=APP)
+        run = subprocess.run(["/bin/sh", "-c", 'echo $$ >"$S/pid"; exec ./update.sh "$@"', "update.sh", *args],
+                             cwd=self.home, env=env, capture_output=True, text=True)
         subprocess.run(["flock", "-w", "20", ".update-lock", "true"], cwd=self.home, check=True)
         return run
 
@@ -308,6 +311,96 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.s / "state").read_text().strip(), "stopped")
         self.run_(fail="curl *latest*")                      # the release page does not answer
         self.assertEqual((self.s / "state").read_text().strip(), "running")
+
+    def test_an_existing_install_without_a_marker_is_copied_before_update(self):
+        for shape in ("container", "volume"):
+            with self.subTest(shape=shape):
+                self.tree("b", installed=False)
+                (self.home / ".env").write_text("PRIVATE=kept\nIMAGE=localhost:5000/x/old@sha256:" + "a" * 64 + "\n")
+                (self.home / ".env").chmod(0o640)
+                if shape == "container":
+                    (self.s / "image").write_text("a\n")
+                    (self.s / "state").write_text("running\n")
+                else:
+                    (self.s / "volume-exists").write_text("yes\n")
+                self.latest("v0.2.2")
+                run = self.run_()
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertEqual((self.s / "volume/people").read_text(), "person")
+                self.assertFalse((self.s / "volume/new-file").exists())
+                self.assertEqual((self.s / "state").read_text().strip(), "running")
+                self.assertIn("PRIVATE=kept", (self.home / ".env").read_text())
+
+    def test_weekly_refuses_a_folder_or_control_file_not_owned_by_root(self):
+        for target in (".", "update.sh", ".git"):
+            with self.subTest(target=target):
+                self.tree(installed=False)
+                path = self.home if target == "." else self.home / target
+                os.chown(path, 12345, -1)
+                try:
+                    run = self.run_(args=("--weekly",))
+                finally:
+                    os.chown(path, 0, -1)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("owned by root", run.stdout)
+
+    def test_by_hand_install_uses_a_root_owned_control_folder(self):
+        readme = (ROOT / "README.md").read_text()
+        self.assertRegex(readme, rf"sudo git clone https://github\.com/[^/]+/{NAME} /opt/{NAME}")
+        self.assertIn(f"cd /opt/{NAME}", readme)
+        self.assertNotIn(f"&& cd {NAME}", readme)
+
+    def test_environment_bytes_and_mode_are_preserved(self):
+        self.tree()
+        original = b"PRIVATE=\xff\nIMAGE=localhost:5000/x/old@sha256:" + b"a" * 64 + b"\n"
+        (self.home / ".env").write_bytes(original)
+        (self.home / ".env").chmod(0o640)
+        run = self.run_()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        value = (self.home / ".env").read_bytes()
+        self.assertIn(b"PRIVATE=\xff\n", value)
+        self.assertIn(b"IMAGE=localhost:5000/x/" + NAME.encode() + b"@sha256:" + b"c" * 64, value)
+        self.assertEqual((self.home / ".env").stat().st_mode & 0o777, 0o640)
+
+    def test_an_environment_link_is_refused_without_touching_its_target(self):
+        self.tree()
+        target = self.home / "operator.env"
+        target.write_text("PRIVATE=operator\n")
+        (self.home / ".env").unlink()
+        (self.home / ".env").symlink_to(target.name)
+        run = self.run_()
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertTrue((self.home / ".env").is_symlink())
+        self.assertEqual(target.read_text(), "PRIVATE=operator\n")
+        self.assertEqual((self.s / "state").read_text().strip(), "running")
+
+    def test_an_environment_write_failure_keeps_the_original(self):
+        self.tree()
+        before = (self.home / ".env").read_bytes()
+        run = self.run_(fail="grep -v *", fail_code=2)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual((self.home / ".env").read_bytes(), before)
+        self.assertEqual((self.s / "state").read_text().strip(), "running")
+
+    def test_an_unhandled_failure_tells_and_restarts_the_unchanged_connector(self):
+        self.tree()
+        (self.home / "notify").write_text('#!/bin/sh\necho "$1" >>told\n')
+        (self.home / "notify").chmod(0o755)
+        run = self.run_(fail="sync *")
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual((self.s / "state").read_text().strip(), "running")
+        self.assertIn("stopped at line", (self.home / "told").read_text())
+        self.assertIn("stopped at line", (self.home / "update.log").read_text())
+
+    def test_notify_precedes_an_unwritable_update_log(self):
+        self.tree()
+        (self.home / "notify").write_text('#!/bin/sh\necho "$1" >>told\n')
+        (self.home / "notify").chmod(0o755)
+        (self.home / "update.log").unlink()
+        (self.home / "update.log").mkdir()
+        run = self.run_(fail="curl *latest*")
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("latest release cannot be read", (self.home / "told").read_text())
 
 
 if __name__ == "__main__":
