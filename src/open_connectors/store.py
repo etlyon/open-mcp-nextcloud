@@ -91,8 +91,13 @@ CREATE TABLE IF NOT EXISTS tokens (
 );
 CREATE INDEX IF NOT EXISTS tokens_conn ON tokens(conn_id);
 CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family);
+CREATE TABLE IF NOT EXISTS health (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    checked INTEGER NOT NULL
+);
 """
 
+SCHEMA_VERSION = 1
 FLOW_SECONDS = 20 * 60
 CODE_SECONDS = 60
 ACCESS_SECONDS = 60 * 60
@@ -190,7 +195,13 @@ class Store:
             os.close(fd)
         self._db = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
+        version = self._db.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, SCHEMA_VERSION):
+            self._db.close()
+            raise StoreError("connection storage has an unsupported schema")
         self._db.executescript(SCHEMA)
+        if version == 0:
+            self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _tx(self):
         store = self
@@ -209,6 +220,21 @@ class Store:
                 return False
 
         return _Tx()
+
+    def health(self) -> None:
+        """Prove this process can read and write the expected connection schema."""
+        try:
+            with self._tx() as db:
+                if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                    raise StoreError("connection storage has an unsupported schema")
+                db.execute(
+                    "INSERT INTO health(singleton, checked) VALUES (1, 1) "
+                    "ON CONFLICT(singleton) DO UPDATE SET checked=health.checked + 1"
+                )
+                if not db.execute("SELECT checked FROM health WHERE singleton=1").fetchone():
+                    raise StoreError("connection storage is unavailable")
+        except sqlite3.Error as exc:
+            raise StoreError("connection storage is unavailable") from exc
 
     # ------------------------------------------------------------------ clients
     def save_client(self, client_id: str, kind: str, metadata: dict[str, Any], secret_hash: str | None = None) -> None:

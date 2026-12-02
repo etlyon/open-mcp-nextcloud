@@ -17,7 +17,7 @@ from open_connectors import config as config_module
 from open_connectors import journal
 from open_connectors.oauth.server import AuthServer, ResourceGate
 from open_connectors.pages import flow as pages
-from open_connectors.store import Store
+from open_connectors.store import Store, StoreError
 
 SWEEP_SECONDS = 600
 APP = "nextcloud"
@@ -47,6 +47,11 @@ class Application:
                            logo=settings.brand_logo if settings.brand_dir else "", name=settings.brand_name)
         self.settings = settings
         self.store = Store(settings.state_dir / "connector.sqlite")
+        try:
+            journal.health()
+        except journal.JournalUnavailable:
+            self.store.close()
+            raise
         self.auth = AuthServer(settings, self.store, adapter or _adapter())
         self.tools = tools_app or _tools_app(settings)
         others = Starlette(routes=[*self.auth.routes(), Route("/healthz", self.healthz, methods=["GET"])])
@@ -54,6 +59,11 @@ class Application:
         self._last_sweep = 0.0
 
     async def healthz(self, _: Request) -> JSONResponse:
+        try:
+            self.store.health()
+            journal.health()
+        except (StoreError, journal.JournalUnavailable):
+            return JSONResponse({"status": "unavailable", "app": self.settings.app}, status_code=503)
         return JSONResponse({"status": "ok", "app": self.settings.app})
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:

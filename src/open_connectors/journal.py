@@ -62,8 +62,13 @@ CREATE TABLE IF NOT EXISTS journal (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     PRIMARY KEY (account, tool, key)
-)
+);
+CREATE TABLE IF NOT EXISTS health (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    checked INTEGER NOT NULL
+);
 """
+SCHEMA_VERSION = 1
 
 
 class JournalUnavailable(Exception):
@@ -109,11 +114,49 @@ def _connect() -> sqlite3.Connection:
     except sqlite3.Error as exc:
         raise JournalUnavailable(type(exc).__name__) from exc
     try:
-        connection.execute(_SCHEMA)
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, SCHEMA_VERSION):
+            raise JournalUnavailable("unsupported schema")
+        connection.executescript(_SCHEMA)
+        if version == 0:
+            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    except JournalUnavailable:
+        connection.close()
+        raise
     except sqlite3.Error as exc:
         connection.close()
         raise JournalUnavailable(type(exc).__name__) from exc
     return connection
+
+
+def health() -> None:
+    """Prove this process can read and write the expected keyed-call schema."""
+    connection = _connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            raise JournalUnavailable("unsupported schema")
+        connection.execute(
+            "INSERT INTO health(singleton, checked) VALUES (1, 1) "
+            "ON CONFLICT(singleton) DO UPDATE SET checked=health.checked + 1"
+        )
+        if not connection.execute("SELECT checked FROM health WHERE singleton=1").fetchone():
+            raise JournalUnavailable("unavailable")
+        connection.execute("COMMIT")
+    except JournalUnavailable:
+        try:
+            connection.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    except sqlite3.Error as exc:
+        try:
+            connection.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise JournalUnavailable(type(exc).__name__) from exc
+    finally:
+        connection.close()
 
 
 def _claim(account: str, tool: str, key: str, digest: str) -> tuple[str, str, str | None] | None:
