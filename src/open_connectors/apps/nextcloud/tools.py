@@ -50,6 +50,11 @@ from open_connectors.throttle import Throttle
 
 THROTTLE = Throttle()
 
+REFUSED_CREDENTIAL_SECONDS = 600.0
+MAX_REFUSED_CONNECTIONS = 10_000
+REFUSED_CREDENTIALS: dict[str, float] = {}
+_refused_checks = 0
+
 LOGGER = logging.getLogger("open_connectors.apps.nextcloud")
 
 APP = "nextcloud"
@@ -170,14 +175,44 @@ def _client(timeout: float) -> httpx.AsyncClient:
     return client
 
 
+def _refused_connection(conn_id: str) -> bool:
+    global _refused_checks
+    now = time.monotonic()
+    _refused_checks += 1
+    expiry = REFUSED_CREDENTIALS.get(conn_id, 0.0)
+    if expiry <= now:
+        REFUSED_CREDENTIALS.pop(conn_id, None)
+    if _refused_checks % 256 == 0:
+        for key, until in list(REFUSED_CREDENTIALS.items()):
+            if until <= now:
+                REFUSED_CREDENTIALS.pop(key, None)
+    return expiry > now
+
+
+def _remember_refused_connection(conn_id: str) -> None:
+    now = time.monotonic()
+    for key, until in list(REFUSED_CREDENTIALS.items()):
+        if until <= now:
+            REFUSED_CREDENTIALS.pop(key, None)
+    if conn_id not in REFUSED_CREDENTIALS and len(REFUSED_CREDENTIALS) >= MAX_REFUSED_CONNECTIONS:
+        oldest = min(REFUSED_CREDENTIALS, key=REFUSED_CREDENTIALS.__getitem__)
+        REFUSED_CREDENTIALS.pop(oldest, None)
+    REFUSED_CREDENTIALS[conn_id] = now + REFUSED_CREDENTIAL_SECONDS
+
+
 async def _request(method: str, url: str, *, timeout: float = 30.0, headers: dict[str, str] | None = None,
                    content: bytes | None = None, max_bytes: int = MAX_LISTING_BYTES) -> bytes:
     """One request to the connection's own server; raises httpx.HTTPStatusError on any non-2xx answer."""
-    if THROTTLE.take(_connection().conn_id):
+    connection = _connection()
+    if _refused_connection(connection.conn_id):
+        raise NextcloudCredentialError(REFUSED_STORED_PASSWORD)
+    if THROTTLE.take(connection.conn_id):
         raise TooManyRequests("too many requests from this connection; nothing was sent.")
     async with _client(timeout) as client:
         async with client.stream(method, url, headers=headers, content=content) as response:
             body = await net.read_capped(response, max_bytes)
+            if response.status_code == 401:
+                _remember_refused_connection(connection.conn_id)
             response.raise_for_status()
             return body
 
@@ -253,6 +288,8 @@ class TooManyRequests(Exception):
 
 
 def _handle_error(exc: Exception) -> str:
+    if isinstance(exc, NextcloudCredentialError):
+        return f"Error: NextcloudCredentialError: {REFUSED_STORED_PASSWORD}"
     if isinstance(exc, httpx.HTTPStatusError):
         if exc.response.status_code == 401:
             return f"Error 401: Nextcloud rejected the request. {REFUSED_STORED_PASSWORD}"

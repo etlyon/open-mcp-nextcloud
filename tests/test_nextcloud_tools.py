@@ -47,6 +47,7 @@ class NextcloudTools(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         FAKE.reset()
+        tools.REFUSED_CREDENTIALS.clear()
         FAKE.dirs |= {"Projects", "Projects/Alpha"}
         FAKE.files["Projects/Alpha/plan.docx"] = (docx_bytes("Launch on Monday"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
         FAKE.files["Projects/notes.txt"] = (b"hello  world\r\n\r\n\r\nbye", "text/plain")
@@ -60,6 +61,7 @@ class NextcloudTools(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         CURRENT.reset(self.token)
         tools.TRANSPORT = self.saved
+        tools.REFUSED_CREDENTIALS.clear()
 
     async def test_list(self):
         items = json.loads(await tools.nextcloud_list(tools.ListInput(path="Projects")))

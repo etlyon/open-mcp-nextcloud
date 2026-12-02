@@ -753,6 +753,21 @@ class AuthServer:
         key = str(form.get("key", ""))
         extra_field = getattr(self.app, "EXTRA_FIELD", "database")
         database = str(form.get(extra_field, ""))[:255 if extra_field == "user" else 120]
+        refused_limit = int(getattr(self.app, "REFUSED_SECRET_LIMIT", 0))
+        refused_window = float(getattr(self.app, "REFUSED_SECRET_WINDOW", 600.0))
+        refused_bucket = "refused_secret"
+        refused_key = str(flow.get("server_host", ""))
+        refused_reservation = None
+        retain_refusal = False
+        if refused_limit:
+            refused_reservation = self.limits.reserve(
+                refused_bucket, refused_key, refused_limit, refused_window
+            )
+            if refused_reservation is None:
+                self.store.update_flow(flow_id, flow)
+                answer = self._failed(request, flow_id, flow, "too_many", status=429)
+                answer.headers["Retry-After"] = str(max(1, int(refused_window)))
+                return answer
         try:
             identity = await self.app.identify(flow["server_url"], key, database, denied_hosts=self._denied)
         except self.app.CheckError as exc:
@@ -765,11 +780,15 @@ class AuthServer:
                 flow["ask_database"] = True          # not a failure: one more field on the same step
                 self.store.update_flow(flow_id, flow)
                 return self._render(request, flow_id, flow, error=exc.code, status=400)
+            retain_refusal = exc.code == "password_refused"
             self.store.update_flow(flow_id, flow)
             return self._failed(request, flow_id, flow, exc.code)
         except net.AddressError as exc:
             self.store.update_flow(flow_id, flow)
             return self._failed(request, flow_id, flow, exc.code)
+        finally:
+            if refused_reservation is not None and not retain_refusal:
+                self.limits.release(refused_bucket, refused_key, refused_reservation)
         # Pasted while the app's login flow was still open: a Grant access clicked meanwhile is not needed.
         await self._drop_pending_login(flow_id, flow, cookie_key)
         flow.update(granted=False, granted_server=None)   # a pasted secret is the person's own: never deleted on cancel

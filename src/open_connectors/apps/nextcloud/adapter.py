@@ -22,6 +22,8 @@ LOGIN_FLOW = True                       # Grant access in Nextcloud, paste as th
 LOGIN_FLOW_SECONDS = probe.LOGIN_FLOW_SECONDS
 EXTRA_FIELD = "user"                    # the paste fallback's second box: the user name
 TRANSPORT: httpx.AsyncBaseTransport | None = None   # tests only (an in-process fake Nextcloud)
+REFUSED_SECRET_LIMIT = 3              # repeated refused pastes close locally for this server
+REFUSED_SECRET_WINDOW = 600.0
 
 
 async def check_address(typed: str, *, denied_hosts: frozenset[str] = frozenset()) -> probe.NextcloudServer:
