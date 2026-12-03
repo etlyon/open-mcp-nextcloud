@@ -392,6 +392,47 @@ class NextcloudFlow(unittest.TestCase):
                 if action == "change":
                     self.assertIn("Nextcloud web address", self.client.get(path).text)
 
+    def test_leaving_during_the_identity_check_does_not_finish_the_sign_in(self):
+        for action in ("cancel", "change"):
+            with self.subTest(action=action):
+                FAKE.reset()
+                client_id = self.register()
+                _, path, csrf = self.to_key_step(client_id)
+                self.client.get(path)
+                FAKE.granted = True
+                granted = FAKE.granted_password
+                started = threading.Event()
+                release = threading.Event()
+                original = self.application.auth.app.identify
+
+                async def slow_identity(*args, **kwargs):
+                    started.set()
+                    await asyncio.to_thread(release.wait)
+                    return await original(*args, **kwargs)
+
+                before = self.application.store._db.execute("SELECT COUNT(*) FROM connections").fetchone()[0]
+                self.application.auth.app.identify = slow_identity
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        refresh = pool.submit(self.client.get, path)
+                        self.assertTrue(started.wait(2), "the identity check did not start")
+                        leaving = self.client.post(path + "/" + action, data={"csrf": csrf})
+                        self.assertEqual(leaving.status_code, 303, leaving.text)
+                        release.set()
+                        stale = refresh.result(timeout=2)
+                finally:
+                    release.set()
+                    self.application.auth.app.identify = original
+
+                after = self.application.store._db.execute("SELECT COUNT(*) FROM connections").fetchone()[0]
+                self.assertEqual(after, before)
+                self.assertNotIn(granted, FAKE.passwords)
+                self.assertNotIn("is connected", stale.text)
+                if action == "cancel":
+                    self.assertIn("error=access_denied", leaving.headers["location"])
+                else:
+                    self.assertIn("Nextcloud web address", self.client.get(path).text)
+
     def test_paste_after_grant_access_deletes_only_the_granted_one(self):
         # Grant access was clicked in Nextcloud, but the person pasted an app password instead.
         path, csrf = self.unknown_assistant_waiting()

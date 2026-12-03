@@ -613,10 +613,29 @@ class AuthServer:
         login["polled"] = now
         self.store.update_flow(flow_id, flow)
         self._polls_in_flight.add(flow_id)
+
+        def current_waiting_flow() -> dict[str, Any] | None:
+            current = self.store.get_flow(flow_id)
+            current_login = current.get("login") if current else None
+            if (not current or current.get("step") != "key" or not current_login
+                    or current.get("server_url") != flow.get("server_url")
+                    or current_login.get("poll") != login.get("poll")):
+                return None
+            return current
+
+        def current_page() -> Response:
+            current = self.store.get_flow(flow_id)
+            return (self._render(request, flow_id, current) if current
+                    else self._error_page(request, "expired", 400))
+
         try:
             poll_token = self.store.open_flow_value(flow_id, cookie_key, login.get("poll", ""))["poll_token"]
             granted = await self.app.poll_login(flow["server_url"], poll_token, denied_hosts=self._denied)
         except (StoreError, KeyError, net.AddressError, self.app.CheckError) as exc:
+            current = current_waiting_flow()
+            if current is None:
+                return current_page()
+            flow = current
             if getattr(exc, "code", "") in ("timeout", "login_wait"):
                 return self._render(request, flow_id, flow)
             flow["login"] = None
@@ -626,19 +645,38 @@ class AuthServer:
             return self._failed(request, flow_id, flow, getattr(exc, "code", "login_failed"))
         finally:
             self._polls_in_flight.discard(flow_id)
+        current = current_waiting_flow()
+        if current is None:
+            if granted:
+                login_name, key = granted
+                await self._disconnect(flow["server_url"], self.app.secret(key, _Granted(login_name)))
+            return current_page()
+        flow = current
+        login = flow["login"]
         if granted is None:
             return self._render(request, flow_id, flow)  # still waiting
         login_name, key = granted
-        flow["login"] = None                         # the app hands its answer out once
-        self._stop_waiting(host, flow_id)
         try:
             identity = await self.app.identify(flow["server_url"], key, login_name, denied_hosts=self._denied)
         except (net.AddressError, self.app.CheckError) as exc:
+            current = current_waiting_flow()
             # Granted but unusable: do not leave the new secret alive in the app.
             await self._disconnect(flow["server_url"], self.app.secret(key, _Granted(login_name)))
+            if current is None:
+                return current_page()
+            flow = current
+            flow["login"] = None
+            self._stop_waiting(host, flow_id)
             flow["error_detail"] = getattr(exc, "detail", "") or ""
             self.store.update_flow(flow_id, flow)
             return self._failed(request, flow_id, flow, exc.code)
+        current = current_waiting_flow()
+        if current is None:
+            await self._disconnect(flow["server_url"], self.app.secret(key, _Granted(login_name)))
+            return current_page()
+        flow = current
+        flow["login"] = None                         # the app hands its answer out once
+        self._stop_waiting(host, flow_id)
         # The app made this secret for us: delete it on cancel, on the server that made it (never another).
         flow.update(granted=True, granted_server=flow["server_url"])
         return self._identified(request, flow_id, flow, cookie_key, key, identity)
