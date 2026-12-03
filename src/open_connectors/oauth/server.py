@@ -590,6 +590,14 @@ class AuthServer:
                 flow["error_detail"] = getattr(exc, "detail", "") or ""
                 self.store.update_flow(flow_id, flow)
                 return self._failed(request, flow_id, flow, exc.code)
+            current = self.store.get_flow(flow_id)
+            if current is None:
+                return self._error_page(request, "expired", 400)
+            if (current.get("step") != "key" or current.get("server_url") != flow.get("server_url")
+                    or current.get("paste") or current.get("login")):
+                return self._render(request, flow_id, current)
+            flow = current
+            starts = int(flow.get("login_starts", 0))
             flow["login"] = {"flow_token": started.flow_token, "started": now, "polled": now, "server": flow["server_url"],
                              "poll": self.store.seal_flow_value(flow_id, cookie_key, {"poll_token": started.poll_token})}
             flow["login_starts"] = starts + 1

@@ -221,6 +221,45 @@ class NextcloudFlow(unittest.TestCase):
             release.set()
             self.application.auth.app.poll_login = original
 
+    def test_two_first_loads_show_the_same_grant_page(self):
+        client_id = self.register()
+        _, path, _ = self.to_key_step(client_id)
+        original = self.application.auth.app.start_login
+        started = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        calls = 0
+
+        async def two_starts(*args, **kwargs):
+            nonlocal calls
+            with lock:
+                calls += 1
+                number = calls
+                if calls == 2:
+                    started.set()
+            await asyncio.to_thread(release.wait)
+            return type("Started", (), {
+                "flow_token": ("A" if number == 1 else "B") * 64,
+                "poll_token": ("P" if number == 1 else "Q") * 64,
+            })()
+
+        self.application.auth.app.start_login = two_starts
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(self.client.get, path)
+                second = pool.submit(self.client.get, path)
+                self.assertTrue(started.wait(2), "both first loads did not start a login")
+                release.set()
+                pages = (first.result(timeout=2), second.result(timeout=2))
+        finally:
+            release.set()
+            self.application.auth.app.start_login = original
+
+        tokens = [re.search(r"/login/v2/flow/([A-Za-z0-9]+)", page.text).group(1) for page in pages]
+        stored = self.application.store.get_flow(path.rsplit("/", 1)[-1])["login"]["flow_token"]
+        self.assertEqual(calls, 2)
+        self.assertEqual(tokens, [stored, stored])
+
     def test_a_temporary_poll_failure_keeps_the_same_login_open(self):
         original = self.application.auth.app.poll_login
         try:
