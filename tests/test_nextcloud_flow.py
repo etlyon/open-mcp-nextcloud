@@ -433,6 +433,47 @@ class NextcloudFlow(unittest.TestCase):
                 else:
                     self.assertIn("Nextcloud web address", self.client.get(path).text)
 
+    def test_change_during_failed_identity_cleanup_keeps_the_address_step(self):
+        client_id = self.register()
+        _, path, csrf = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        deleting = threading.Event()
+        release = threading.Event()
+        original_identify = self.application.auth.app.identify
+        original_disconnect = self.application.auth.app.on_disconnect
+
+        async def refused_identity(*args, **kwargs):
+            raise self.application.auth.app.CheckError("password_refused")
+
+        async def slow_disconnect(*args, **kwargs):
+            deleting.set()
+            await asyncio.to_thread(release.wait)
+            return await original_disconnect(*args, **kwargs)
+
+        self.application.auth.app.identify = refused_identity
+        self.application.auth.app.on_disconnect = slow_disconnect
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                refresh = pool.submit(self.client.get, path)
+                self.assertTrue(deleting.wait(2), "the granted password delete did not start")
+                changed = self.client.post(path + "/change", data={"csrf": csrf})
+                self.assertEqual(changed.status_code, 303, changed.text)
+                release.set()
+                stale = refresh.result(timeout=2)
+        finally:
+            release.set()
+            self.application.auth.app.identify = original_identify
+            self.application.auth.app.on_disconnect = original_disconnect
+
+        flow = self.application.store.get_flow(path.rsplit("/", 1)[-1])
+        self.assertEqual(flow["step"], "server")
+        self.assertIsNone(flow.get("login"))
+        self.assertNotIn(granted, FAKE.passwords)
+        self.assertNotIn("didn’t connect", stale.text)
+        self.assertIn("Nextcloud web address", self.client.get(path).text)
+
     def test_paste_after_grant_access_deletes_only_the_granted_one(self):
         # Grant access was clicked in Nextcloud, but the person pasted an app password instead.
         path, csrf = self.unknown_assistant_waiting()

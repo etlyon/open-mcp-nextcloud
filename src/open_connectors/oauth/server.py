@@ -664,6 +664,9 @@ class AuthServer:
             await self._disconnect(flow["server_url"], self.app.secret(key, _Granted(login_name)))
             if current is None:
                 return current_page()
+            current = current_waiting_flow()
+            if current is None:
+                return current_page()
             flow = current
             flow["login"] = None
             self._stop_waiting(host, flow_id)
