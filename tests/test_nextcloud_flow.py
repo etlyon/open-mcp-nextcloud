@@ -595,6 +595,27 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertEqual(FAKE.deleted, [FAKE.granted_password])
 
+    def test_old_reused_refresh_token_deletes_the_app_password(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+        granted = FAKE.granted_password
+        refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                       "refresh_token": tokens["refresh_token"],
+                                                       "client_id": client_id})
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.application.store._db.execute(
+            "UPDATE tokens SET used=? WHERE kind='refresh' AND used IS NOT NULL", (time.time() - 61,))
+
+        repeated = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                     "refresh_token": tokens["refresh_token"],
+                                                     "client_id": client_id})
+
+        self.assertEqual(repeated.status_code, 400)
+        self.assertEqual(FAKE.deleted, [granted])
+
     def test_waiting_sign_ins_share_the_server_fairly(self):
         # A server's poll budget is shared: sign-ins that used it up never starve another one.
         self.oauth.POLL_PER_HOST = 2

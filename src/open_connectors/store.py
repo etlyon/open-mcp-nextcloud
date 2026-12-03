@@ -185,6 +185,7 @@ class Grant:
     redirect_uri: str = ""
     code_challenge: str = ""
     expired: bool = False
+    reused: bool = False
 
 
 class Store:
@@ -426,18 +427,20 @@ class Store:
                              "WHERE token_hash=? AND kind='refresh'", (digest(token),)).fetchone()
             if not row:
                 return None
-            if row[6] is not None:
+            reused = row[6] is not None
+            if reused:
                 db.execute("DELETE FROM tokens WHERE family=?", (row[4],))
+            elif row[1] != client_id or row[5] < time.time():
                 return None
-            if row[1] != client_id or row[5] < time.time():
-                return None
-            db.execute("UPDATE tokens SET used=? WHERE token_hash=?", (time.time(), digest(token)))
-            db.execute("DELETE FROM tokens WHERE family=? AND kind='access'", (row[4],))
+            else:
+                db.execute("UPDATE tokens SET used=? WHERE token_hash=?", (time.time(), digest(token)))
+                db.execute("DELETE FROM tokens WHERE family=? AND kind='access'", (row[4],))
         try:
             data_key = _unwrap(token, bytes(row[7]))
         except StoreError:
             return None
-        return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key, family=row[4])
+        return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key,
+                     family=row[4], reused=reused)
 
     def connection_for_token(self, token: str) -> Connection | None:
         """The connection a token still on record opens (for a disconnect hook), or None.

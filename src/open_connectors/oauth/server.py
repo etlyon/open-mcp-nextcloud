@@ -1015,6 +1015,9 @@ class AuthServer:
             grant = self.store.rotate_refresh(str(form.get("refresh_token", "")), client.client_id)
             if grant is None:
                 return self._token_error("invalid_grant")
+            if grant.reused:
+                await self._drop_connection(grant)
+                return self._token_error("invalid_grant")
             resource = form.get("resource")
             if resource and resource != grant.resource:
                 return self._token_error("invalid_target")
