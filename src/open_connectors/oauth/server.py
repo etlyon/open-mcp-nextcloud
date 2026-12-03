@@ -992,6 +992,9 @@ class AuthServer:
             grant = self.store.take_code(str(form.get("code", "")))
             if grant is None:
                 return self._token_error("invalid_grant")
+            if grant.expired:
+                await self._drop_connection(grant)
+                return self._token_error("invalid_grant")
             # The code is used up: on any refusal below, its connection can never be opened again. Drop it,
             # with the app's disconnect (the app password granted moments ago must not stay alive).
             if grant.client_id != client.client_id or str(form.get("redirect_uri", grant.redirect_uri)) != grant.redirect_uri:

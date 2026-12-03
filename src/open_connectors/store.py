@@ -184,6 +184,7 @@ class Grant:
     family: str = ""
     redirect_uri: str = ""
     code_challenge: str = ""
+    expired: bool = False
 
 
 class Store:
@@ -385,14 +386,14 @@ class Store:
                              "FROM codes WHERE code_hash=?", (digest(code),)).fetchone()
             if row:
                 db.execute("DELETE FROM codes WHERE code_hash=?", (digest(code),))
-        if not row or row[7] < time.time():
+        if not row:
             return None
         try:
             data_key = _unwrap(code, bytes(row[6]))
         except StoreError:
             return None
         return Grant(conn_id=row[0], client_id=row[1], resource=row[4], scope=row[5], data_key=data_key,
-                     redirect_uri=row[2], code_challenge=row[3])
+                     redirect_uri=row[2], code_challenge=row[3], expired=row[7] < time.time())
 
     # ------------------------------------------------------------------ tokens
     def issue_tokens(self, grant: Grant) -> tuple[str, str, int]:

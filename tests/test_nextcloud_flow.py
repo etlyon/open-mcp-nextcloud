@@ -579,6 +579,22 @@ class NextcloudFlow(unittest.TestCase):
                 self.assertEqual(r.status_code, 400)
                 self.assertEqual(FAKE.deleted, [FAKE.granted_password])
 
+    def test_expired_code_exchange_deletes_the_app_password(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        done = self.client.get(path).text
+        code = parse_qs(urlsplit(back_link(done)).query)["code"][0]
+        self.application.store._db.execute("UPDATE codes SET expires=?", (time.time() - 10,))
+
+        r = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                              "redirect_uri": CLAUDE_CB, "code_verifier": verifier,
+                                              "client_id": client_id})
+
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(FAKE.deleted, [FAKE.granted_password])
+
     def test_waiting_sign_ins_share_the_server_fairly(self):
         # A server's poll budget is shared: sign-ins that used it up never starve another one.
         self.oauth.POLL_PER_HOST = 2
