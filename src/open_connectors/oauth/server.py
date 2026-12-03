@@ -658,10 +658,12 @@ class AuthServer:
         login_name, key = granted
         try:
             identity = await self.app.identify(flow["server_url"], key, login_name, denied_hosts=self._denied)
-        except (net.AddressError, self.app.CheckError) as exc:
+        except Exception as exc:
             current = current_waiting_flow()
             # Granted but unusable: do not leave the new secret alive in the app.
             await self._disconnect(flow["server_url"], self.app.secret(key, _Granted(login_name)))
+            if not isinstance(exc, (net.AddressError, self.app.CheckError)):
+                raise
             if current is None:
                 return current_page()
             current = current_waiting_flow()

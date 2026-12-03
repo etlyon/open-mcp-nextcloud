@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+import ssl
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -104,7 +105,7 @@ def login_url(server_url: str, flow_token: str) -> str:
 def _json_or_none(body: bytes) -> Any:
     try:
         return json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
 
 
@@ -122,7 +123,7 @@ async def _send(client: httpx.AsyncClient, method: str, url: str, *, max_bytes: 
             return response.status_code, body
     except httpx.TimeoutException:
         raise NextcloudCheckError("timeout") from None
-    except httpx.TransportError:
+    except (httpx.TransportError, httpx.DecodingError, ssl.SSLError, RecursionError):
         raise NextcloudCheckError("unreachable") from None
 
 
@@ -130,7 +131,9 @@ def _major(version: object) -> int | None:
     if not isinstance(version, str):
         return None
     head = version.strip().split(".", 1)[0]
-    return int(head) if head.isdigit() else None
+    if not head.isascii() or not head.isdecimal() or len(head) > 4:
+        return None
+    return int(head)
 
 
 async def check_address(raw: str, *, transport: httpx.AsyncBaseTransport | None = None,

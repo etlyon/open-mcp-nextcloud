@@ -474,6 +474,27 @@ class NextcloudFlow(unittest.TestCase):
         self.assertNotIn("didn’t connect", stale.text)
         self.assertIn("Nextcloud web address", self.client.get(path).text)
 
+    def test_a_failed_granted_identity_check_removes_the_app_password(self):
+        client_id = self.register()
+        _, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        original_identify = self.application.auth.app.identify
+
+        async def unreadable_identity(*args, **kwargs):
+            raise RuntimeError("stood-in unreadable identity answer")
+
+        self.application.auth.app.identify = unreadable_identity
+        try:
+            failed = self.client.get(path)
+        finally:
+            self.application.auth.app.identify = original_identify
+
+        self.assertEqual(failed.status_code, 400)
+        self.assertNotIn(granted, FAKE.passwords)
+        self.assertEqual(FAKE.deleted, [granted])
+
     def test_paste_after_grant_access_deletes_only_the_granted_one(self):
         # Grant access was clicked in Nextcloud, but the person pasted an app password instead.
         path, csrf = self.unknown_assistant_waiting()
