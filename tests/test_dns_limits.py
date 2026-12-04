@@ -89,6 +89,21 @@ class ResolverLimits(unittest.IsolatedAsyncioTestCase):
                 await net.resolve_public("mixed.example")
         self.assertEqual(caught.exception.code, "not_public")
 
+    async def test_a_private_ipv6_answer_is_not_public(self):
+        """A site-local or reserved IPv6 answer is not a public address."""
+        public = "2001:4860:4860::8888"
+        with patch.object(socket, "getaddrinfo", return_value=_answers(public, "8.8.8.8")):
+            self.assertEqual(await net.resolve_public("public.example"), [public, "8.8.8.8"])
+        for hidden in ("fec0::1", "5f00::1", "4000::1"):
+            with patch.object(socket, "getaddrinfo", return_value=_answers(hidden)):
+                with self.assertRaises(net.AddressError) as caught:
+                    await net.resolve_public("hidden.example")
+            self.assertEqual(caught.exception.code, "not_public", hidden)
+        with patch.object(socket, "getaddrinfo", return_value=_answers("8.8.8.8", "fec0::1")):
+            with self.assertRaises(net.AddressError) as caught:
+                await net.resolve_public("mixed.example")
+        self.assertEqual(caught.exception.code, "not_public")
+
 
 if __name__ == "__main__":
     unittest.main()
