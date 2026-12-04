@@ -10,6 +10,11 @@ never reach this module. Keyed calls fail closed when the journal is not
 configured or not writable.
 
 The account is part of the key: two accounts using the same key never share a row.
+
+A connection's rows are removed with the connection. Every row is removed after
+:data:`KEEP_SECONDS`. One connection keeps at most :data:`ROWS_PER_ACCOUNT` rows,
+and a stored answer is at most :data:`RESULT_MAX_BYTES`. A larger answer is
+returned to that call and is not kept. A key whose row has gone writes again.
 """
 
 from __future__ import annotations
@@ -29,6 +34,9 @@ LOGGER = logging.getLogger("open_connectors.journal")
 
 JOURNAL_ENV = "OPEN_CONNECTORS_JOURNAL"
 POLL_SECONDS = 0.1
+KEEP_SECONDS = 7 * 24 * 60 * 60
+RESULT_MAX_BYTES = 8 * 1024
+ROWS_PER_ACCOUNT = 200
 
 IdempotencyKey = Annotated[
     str | None,
@@ -164,12 +172,14 @@ def _claim(account: str, tool: str, key: str, digest: str) -> tuple[str, str, st
     connection = _connect()
     try:
         connection.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        _drop_old(connection, now)
         row = connection.execute(
             "SELECT status, fingerprint, result FROM journal WHERE account = ? AND tool = ? AND key = ?",
             (account, tool, key),
         ).fetchone()
         if row is None:
-            now = time.time()
+            _make_room(connection, account)
             connection.execute(
                 "INSERT INTO journal (account, tool, key, status, fingerprint, result, created_at, updated_at) "
                 "VALUES (?, ?, ?, 'in_progress', ?, NULL, ?, ?)",
@@ -193,7 +203,7 @@ def _record(account: str, tool: str, key: str, status: str, result: str | None) 
             connection.execute(
                 "UPDATE journal SET status = ?, result = ?, updated_at = ? "
                 "WHERE account = ? AND tool = ? AND key = ?",
-                (status, result, time.time(), account, tool, key),
+                (status, _stored_result(result), time.time(), account, tool, key),
             )
         finally:
             connection.close()
@@ -222,6 +232,60 @@ def _release(account: str, tool: str, key: str) -> bool:
         )
         return False
     return True
+
+
+def _drop_old(connection: sqlite3.Connection, now: float) -> int:
+    """Remove every row older than :data:`KEEP_SECONDS`."""
+    return connection.execute("DELETE FROM journal WHERE updated_at < ?", (now - KEEP_SECONDS,)).rowcount
+
+
+def _make_room(connection: sqlite3.Connection, account: str) -> None:
+    """Drop this connection's oldest settled rows so one more claim fits under the cap."""
+    count = connection.execute("SELECT COUNT(*) FROM journal WHERE account=?", (account,)).fetchone()[0]
+    extra = count - (ROWS_PER_ACCOUNT - 1)
+    if extra > 0:
+        connection.execute(
+            "DELETE FROM journal WHERE rowid IN ("
+            "SELECT rowid FROM journal WHERE account=? AND status!='in_progress' "
+            "ORDER BY updated_at ASC LIMIT ?)",
+            (account, extra),
+        )
+
+
+def _stored_result(result: str | None) -> str | None:
+    """The answer kept on disk. A larger answer is not kept."""
+    if result is None or len(result.encode("utf-8")) <= RESULT_MAX_BYTES:
+        return result
+    return _dumps({"kept": False, "reason": "result too large to store"})
+
+
+def forget_account(account: str) -> None:
+    """Drop this connection's rows. A missing journal leaves the caller unchanged."""
+    try:
+        connection = _connect()
+    except JournalUnavailable:
+        return
+    try:
+        connection.execute("DELETE FROM journal WHERE account=?", (account,))
+    except sqlite3.Error as exc:
+        LOGGER.warning("idempotency journal forget failed reason=%s", type(exc).__name__)
+    finally:
+        connection.close()
+
+
+def sweep_finished(now: float | None = None) -> int:
+    """Drop every row older than :data:`KEEP_SECONDS`. A missing journal removes nothing."""
+    try:
+        connection = _connect()
+    except JournalUnavailable:
+        return 0
+    try:
+        return _drop_old(connection, time.time() if now is None else now)
+    except sqlite3.Error as exc:
+        LOGGER.warning("idempotency journal sweep failed reason=%s", type(exc).__name__)
+        return 0
+    finally:
+        connection.close()
 
 
 def sweep_stale_claims(timeouts: dict[str, float]) -> int:

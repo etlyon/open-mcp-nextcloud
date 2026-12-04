@@ -39,6 +39,8 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from open_connectors import journal
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
     client_id TEXT PRIMARY KEY,
@@ -579,6 +581,7 @@ class Store:
             db.execute("DELETE FROM tokens WHERE conn_id=?", (conn_id,))
             db.execute("DELETE FROM codes WHERE conn_id=?", (conn_id,))
             db.execute("DELETE FROM connections WHERE conn_id=?", (conn_id,))
+        journal.forget_account(conn_id)
 
     def sweep(self) -> int:
         """Drop expired grants, unusable connections and old clients no live sign-in still names."""
@@ -590,6 +593,12 @@ class Store:
             # finds it after the sweep. check_access already refuses an expired one.
             db.execute("DELETE FROM tokens WHERE expires < ? AND (kind!='access' "
                        "OR conn_id NOT IN (SELECT conn_id FROM connections))", (now,))
+            gone = [
+                row[0] for row in db.execute(
+                    "SELECT conn_id FROM connections WHERE created < ? AND conn_id NOT IN (SELECT conn_id FROM tokens) "
+                    "AND conn_id NOT IN (SELECT conn_id FROM codes)", (now - 2 * CODE_SECONDS,)
+                )
+            ]
             connections = db.execute(
                 "DELETE FROM connections WHERE created < ? AND conn_id NOT IN (SELECT conn_id FROM tokens) "
                 "AND conn_id NOT IN (SELECT conn_id FROM codes)", (now - 2 * CODE_SECONDS,))
@@ -600,7 +609,10 @@ class Store:
                 "AND NOT EXISTS (SELECT 1 FROM flows WHERE json_valid(flows.data) "
                 "AND json_extract(flows.data, '$.client_id')=clients.client_id)",
                 (now - FLOW_SECONDS,))
-            return connections.rowcount + clients.rowcount
+        for conn_id in gone:
+            journal.forget_account(conn_id)
+        journal.sweep_finished(now)
+        return connections.rowcount + clients.rowcount
 
     def close(self) -> None:
         self._db.close()

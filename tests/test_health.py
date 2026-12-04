@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -85,6 +86,52 @@ class PersistedHealthTests(unittest.IsolatedAsyncioTestCase):
                         os.environ.pop(journal.JOURNAL_ENV, None)
                     else:
                         os.environ[journal.JOURNAL_ENV] = saved
+
+    async def test_a_keyed_record_goes_with_the_connection_and_does_not_grow_forever(self):
+        """Disconnecting drops the record. An old key writes again. Size and count stay capped."""
+        await self._keyed("conn-gone", "once", "written")
+        self.application.store.delete_connection("conn-gone")
+        self.assertEqual(self._journal_count("conn-gone"), 0)
+
+        await self._keyed("conn-old", "later", "written")
+        aged = time.time() - journal.KEEP_SECONDS - 60
+        with sqlite3.connect(self.journal_path) as db:
+            db.execute("UPDATE journal SET updated_at=? WHERE account=?", (aged, "conn-old"))
+        self.application.store.sweep()
+        calls = await self._keyed("conn-old", "later", "written")
+        self.assertEqual(calls, 1)
+
+        big = "x" * (journal.RESULT_MAX_BYTES + 80)
+        await self._keyed("conn-big", "big", big)
+        with sqlite3.connect(self.journal_path) as db:
+            stored = db.execute("SELECT result FROM journal WHERE account=?", ("conn-big",)).fetchone()[0]
+        self.assertLessEqual(len(stored.encode("utf-8")), journal.RESULT_MAX_BYTES)
+
+        for number in range(journal.ROWS_PER_ACCOUNT + 1):
+            await self._keyed("conn-many", f"k{number}", "written", arguments={"n": number})
+        self.assertLessEqual(self._journal_count("conn-many"), journal.ROWS_PER_ACCOUNT)
+
+    async def _keyed(self, account: str, key: str, result: str, arguments: dict | None = None) -> int:
+        calls = {"n": 0}
+
+        async def execute() -> str:
+            calls["n"] += 1
+            return result
+
+        await journal.run_keyed(
+            account=account,
+            tool="nextcloud_write",
+            key=key,
+            arguments=arguments or {"path": "notes.txt"},
+            timeout=5,
+            execute=execute,
+            classify=lambda text: "success",
+        )
+        return calls["n"]
+
+    def _journal_count(self, account: str) -> int:
+        with sqlite3.connect(self.journal_path) as db:
+            return db.execute("SELECT COUNT(*) FROM journal WHERE account=?", (account,)).fetchone()[0]
 
 
 if __name__ == "__main__":
