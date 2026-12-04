@@ -514,7 +514,10 @@ class Store:
         with self._tx() as db:
             db.execute("DELETE FROM flows WHERE expires < ?", (now,))
             db.execute("DELETE FROM codes WHERE expires < ?", (now,))
-            db.execute("DELETE FROM tokens WHERE expires < ?", (now,))
+            # An access token's row stays for the life of its connection, so Disconnect still
+            # finds it after the sweep. check_access already refuses an expired one.
+            db.execute("DELETE FROM tokens WHERE expires < ? AND (kind!='access' "
+                       "OR conn_id NOT IN (SELECT conn_id FROM connections))", (now,))
             connections = db.execute(
                 "DELETE FROM connections WHERE created < ? AND conn_id NOT IN (SELECT conn_id FROM tokens) "
                 "AND conn_id NOT IN (SELECT conn_id FROM codes)", (now - 2 * CODE_SECONDS,))

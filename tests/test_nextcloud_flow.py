@@ -559,6 +559,24 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(FAKE.deleted, [granted])
 
+    def test_revoke_after_the_sweep_still_deletes_the_app_password(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        tok = self.tokens(client_id, self.client.get(path).text, verifier)
+        self.application.store._db.execute("UPDATE tokens SET expires=? WHERE kind='access'", (time.time() - 10,))
+        self.application.store.sweep()
+
+        revoked = self.client.post("/revoke", data={"token": tok["access_token"], "client_id": client_id})
+        self.assertEqual(revoked.status_code, 200)
+        self.assertEqual(FAKE.deleted, [granted])
+        refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                      "refresh_token": tok["refresh_token"],
+                                                      "client_id": client_id})
+        self.assertEqual(refreshed.status_code, 400)
+
     def test_refused_code_exchange_deletes_the_app_password(self):
         for case in ("pkce", "resource"):
             with self.subTest(case=case):
