@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import replace
 import hashlib
 import html as htmllib
 import json
@@ -102,8 +103,8 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(r.status_code, 302, r.text)
         return verifier, r.headers["location"]
 
-    def to_key_step(self, client_id, address=f"https://{HOST}/apps/files/files?dir=/&fileid=2"):
-        verifier, path = self.start(client_id)
+    def to_key_step(self, client_id, address=f"https://{HOST}/apps/files/files?dir=/&fileid=2", redirect=CLAUDE_CB):
+        verifier, path = self.start(client_id, redirect=redirect)
         page = self.client.get(path)
         self.assertIn('placeholder="cloud.example.com"', page.text)
         self.assertIn("Nextcloud web address", page.text)
@@ -111,11 +112,11 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(r.status_code, 303, r.text)
         return verifier, path, csrf_of(page.text)
 
-    def tokens(self, client_id, page, verifier):
+    def tokens(self, client_id, page, verifier, redirect=CLAUDE_CB):
         q = parse_qs(urlsplit(back_link(page)).query)
         self.assertEqual(q["iss"], [PUBLIC])
         r = self.client.post("/token", data={"grant_type": "authorization_code", "code": q["code"][0],
-                                             "redirect_uri": CLAUDE_CB, "code_verifier": verifier, "client_id": client_id})
+                                             "redirect_uri": redirect, "code_verifier": verifier, "client_id": client_id})
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()
 
@@ -714,6 +715,44 @@ class NextcloudFlow(unittest.TestCase):
             self.assertNotEqual(opened.secret.get("app_password"), granted)
         self.assertIsNone(data_key)
         self.assertEqual(self.mcp(refreshed.json()["access_token"], "tools/list").status_code, 200)
+
+    def test_refusing_an_unknown_assistant_stops_one_already_connected(self):
+        redirect = "https://unknown.example/callback"
+        client_id = self.register(redirect=redirect, name="Other")
+        verifier, path, _ = self.to_key_step(client_id, redirect=redirect)
+        self.client.get(path)
+        FAKE.granted = True
+        polled = self.client.get(path)
+        if polled.status_code == 303:
+            polled = self.client.get(polled.headers["location"])
+        if "allow" in polled.text:
+            allowed = self.client.post(path + "/allow", data={"csrf": csrf_of(polled.text)})
+            self.assertIn(allowed.status_code, (200, 303), allowed.text)
+            polled = allowed if allowed.status_code == 200 else self.client.get(allowed.headers["location"])
+        tokens = self.tokens(client_id, polled.text, verifier, redirect=redirect)
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        listed_id = self.register()
+        listed_verifier, listed_path, _ = self.to_key_step(listed_id)
+        self.client.get(listed_path)
+        FAKE.handed_out = False
+        listed_page = self.client.get(listed_path)
+        listed = self.tokens(listed_id, listed_page.text, listed_verifier)
+        saved = self.application.auth.s
+        try:
+            self.application.auth.s = replace(saved, other_assistants=False)
+            stopped = self.mcp(tokens["access_token"], "tools/list")
+            self.assertEqual(stopped.status_code, 401)
+            refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                          "refresh_token": tokens["refresh_token"],
+                                                          "client_id": client_id})
+            self.assertEqual(refreshed.status_code, 401, refreshed.text)
+            self.assertEqual(self.mcp(listed["access_token"], "tools/list").status_code, 200)
+            kept = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                     "refresh_token": listed["refresh_token"],
+                                                     "client_id": listed_id})
+            self.assertEqual(kept.status_code, 200, kept.text)
+        finally:
+            self.application.auth.s = saved
 
     def test_a_stopped_code_exchange_can_still_be_finished(self):
         client_id = self.register()

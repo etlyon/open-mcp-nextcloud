@@ -995,6 +995,8 @@ class AuthServer:
         client = await self._client_auth(request, form)
         if isinstance(client, Response):
             return client
+        if not self.s.other_assistants and not client_registry.client_is_listed(self.s, client):
+            return self._token_error("invalid_client", 401)
         grant_type = form.get("grant_type")
         if grant_type == "authorization_code":
             verifier = str(form.get("code_verifier", ""))
@@ -1170,6 +1172,15 @@ class ResourceGate:
             # A server taken off the operator's list stops working at once.
             host = (urlsplit(connection.server).hostname or "").lower()
             if not self.auth.s.server_allowed(host):
+                connection = None
+        if connection is not None and not self.auth.s.other_assistants:
+            # An assistant taken off the list stops working at once, as a server does.
+            try:
+                client = await client_registry.load_client(connection.client_id, self.auth.store, self.auth.s,
+                                                            fetch_missing=False)
+            except client_registry.ClientError:
+                client = None
+            if client is None or not client_registry.client_is_listed(self.auth.s, client):
                 connection = None
         allowed = getattr(self.auth.app, "connection_allowed", None)
         if connection is not None and allowed is not None and not allowed(connection):

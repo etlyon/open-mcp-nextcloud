@@ -194,6 +194,20 @@ def known_assistant(settings: Settings, client: ClientInfo, redirect_uri: str) -
     return None
 
 
+def client_is_listed(settings: Settings, client: ClientInfo) -> bool:
+    """Whether this client is still an assistant the operator lists.
+
+    A metadata document matches its host. A registration matches when one of its return addresses is listed.
+    The loopback consent exception is only for a new sign-in; a connection already made stays listed by its host.
+    """
+    if client.kind == "cimd":
+        parts = _plain(client.client_id)
+        host = (parts.hostname or "").lower() if parts is not None else ""
+        return bool(host and any(host == listed for assistant in settings.assistants for listed in assistant.cimd_hosts))
+    listed = {uri for assistant in settings.assistants for uri in assistant.redirect_uris}
+    return any(uri in listed for uri in client.redirect_uris)
+
+
 def _auth_methods(doc: dict[str, Any]) -> list[str]:
     methods: list[str] = []
     single = doc.get("token_endpoint_auth_method")
