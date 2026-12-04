@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 import time
@@ -24,6 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from starlette.testclient import TestClient
 
+from open_connectors.store import Grant, StoreError, _unwrap, digest
 from tests.fake_nextcloud import FLOW_TOKEN, HOST, LOGIN_NAME, OTHER_HOST, POLL_TOKEN, FakeNextcloud
 
 PUBLIC = "https://nextcloud.connector.test"
@@ -685,6 +687,33 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(self.mcp(first.json()["access_token"], "tools/list").status_code, 200)
         self.assertEqual(self.mcp(retried.json()["access_token"], "tools/list").status_code, 200)
         self.assertEqual(FAKE.deleted, [])
+
+    def test_a_replaced_refresh_cannot_open_a_database_copy(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+        refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                      "refresh_token": tokens["refresh_token"],
+                                                      "client_id": client_id})
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.application.store._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        copy = sqlite3.connect(f"file:{self.application.store._path}?mode=ro", uri=True)
+        row = copy.execute("SELECT conn_id, client_id, resource, scope, wrapped, family FROM tokens "
+                           "WHERE token_hash=? AND kind='refresh'", (digest(tokens["refresh_token"]),)).fetchone()
+        copy.close()
+        try:
+            data_key = _unwrap(tokens["refresh_token"], bytes(row[4]))
+        except StoreError:
+            data_key = None
+        if data_key is not None:
+            opened = self.application.store.get_connection(Grant(
+                conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key, family=row[5]))
+            self.assertNotEqual(opened.secret.get("app_password"), granted)
+        self.assertIsNone(data_key)
+        self.assertEqual(self.mcp(refreshed.json()["access_token"], "tools/list").status_code, 200)
 
     def test_a_stopped_code_exchange_can_still_be_finished(self):
         client_id = self.register()

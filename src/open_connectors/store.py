@@ -195,6 +195,7 @@ class Store:
         self._path = str(path)
         self._lock = threading.RLock()
         self._tx_depth = 0
+        self._used_keys: dict[str, tuple[bytes, float]] = {}
         if not Path(self._path).exists():
             fd = os.open(self._path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
             os.close(fd)
@@ -234,6 +235,24 @@ class Store:
                 return False
 
         return _Tx()
+
+    def _keep_used_key(self, token_hash: str, data_key: bytes) -> None:
+        """The live process can still open a refresh it just used. A database copy cannot."""
+        now = time.time()
+        with self._lock:
+            self._used_keys = {key: item for key, item in self._used_keys.items() if now - item[1] < REFRESH_SECONDS}
+            self._used_keys[token_hash] = (data_key, now)
+
+    def _used_key(self, token_hash: str) -> bytes | None:
+        with self._lock:
+            item = self._used_keys.get(token_hash)
+        if item is None or time.time() - item[1] >= REFRESH_SECONDS:
+            return None
+        return item[0]
+
+    def _drop_used_key(self, token_hash: str) -> None:
+        with self._lock:
+            self._used_keys.pop(token_hash, None)
 
     def health(self) -> None:
         """Prove this process can read and write the expected connection schema."""
@@ -442,6 +461,7 @@ class Store:
         """
         mismatched = False
         reused = False
+        remembered: bytes | None = None
         with self._tx() as db:
             row = db.execute("SELECT conn_id, client_id, resource, scope, family, expires, used, wrapped FROM tokens "
                              "WHERE token_hash=? AND kind='refresh'", (digest(token),)).fetchone()
@@ -450,22 +470,37 @@ class Store:
             if row[1] != client_id:
                 return None
             used = row[6]
-            if used is not None and used < time.time() - REFRESH_RETRY_SECONDS:
+            now = time.time()
+            if used is not None and used < now - REFRESH_RETRY_SECONDS:
                 db.execute("DELETE FROM tokens WHERE family=?", (row[4],))
                 reused = True
-            elif row[5] < time.time():
+            elif row[5] < now:
                 return None
             elif resource and resource != row[2]:
                 mismatched = True
             elif used is None:
-                db.execute("UPDATE tokens SET used=? WHERE token_hash=?", (time.time(), digest(token)))
+                try:
+                    remembered = _unwrap(token, bytes(row[7]))
+                except StoreError:
+                    return None
+                # The hash, family and used time are enough to detect reuse. The wrap would keep
+                # opening the app password from a copy of this database.
+                db.execute("UPDATE tokens SET used=?, wrapped=? WHERE token_hash=?", (now, b"", digest(token)))
         if mismatched:
             return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=b"",
                          family=row[4], mismatched=True)
-        try:
-            data_key = _unwrap(token, bytes(row[7]))
-        except StoreError:
-            return None
+        if remembered is not None:
+            self._keep_used_key(digest(token), remembered)
+            data_key = remembered
+        else:
+            data_key = self._used_key(digest(token))
+            if data_key is None:
+                try:
+                    data_key = _unwrap(token, bytes(row[7]))
+                except StoreError:
+                    return None
+        if reused:
+            self._drop_used_key(digest(token))
         return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key,
                      family=row[4], reused=reused)
 
@@ -483,6 +518,11 @@ class Store:
             return None
         try:
             data_key = _unwrap(token, bytes(row[4]))
+        except StoreError:
+            data_key = self._used_key(digest(token))
+            if data_key is None:
+                return None
+        try:
             return self.get_connection(Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3],
                                              data_key=data_key, family=row[6]))
         except StoreError:
