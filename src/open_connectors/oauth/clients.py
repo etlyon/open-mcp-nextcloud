@@ -208,6 +208,18 @@ def client_is_listed(settings: Settings, client: ClientInfo) -> bool:
     return any(uri in listed for uri in client.redirect_uris)
 
 
+def connection_is_listed(settings: Settings, client: ClientInfo, return_uri: str) -> bool:
+    """Whether this existing connection is still an assistant the operator lists.
+
+    A registration is kept or stopped by the return address its sign-in used.
+    A connection stored before that address was kept falls back to the client.
+    A metadata document stays listed by its host.
+    """
+    if client.kind == "cimd" or not return_uri:
+        return client_is_listed(settings, client)
+    return known_assistant(settings, client, return_uri) is not None
+
+
 def _auth_methods(doc: dict[str, Any]) -> list[str]:
     methods: list[str] = []
     single = doc.get("token_endpoint_auth_method")

@@ -995,7 +995,8 @@ class AuthServer:
         client = await self._client_auth(request, form)
         if isinstance(client, Response):
             return client
-        if not self.s.other_assistants and not client_registry.client_is_listed(self.s, client):
+        if not self.s.other_assistants and not client_registry.connection_is_listed(
+                self.s, client, self._presented_return(form, client)):
             return self._token_error("invalid_client", 401)
         grant_type = form.get("grant_type")
         if grant_type == "authorization_code":
@@ -1053,6 +1054,19 @@ class AuthServer:
             self.limits.release("token", ip, reservation)
             return self._token_response(access, refresh, ttl, grant.scope)
         return self._token_error("unsupported_grant_type")
+
+    def _presented_return(self, form: dict[str, str], client: Any) -> str:
+        """The return address of this token request, without using the code or the refresh."""
+        if client.kind == "cimd":
+            return ""
+        kind = form.get("grant_type")
+        if kind == "authorization_code":
+            found = self.store.code_redirect(str(form.get("code", "")))
+        elif kind == "refresh_token":
+            found = self.store.refresh_return(str(form.get("refresh_token", "")))
+        else:
+            found = None
+        return found or ""
 
     async def revoke(self, request: Request) -> Response:
         ip = client_ip(request)
@@ -1180,7 +1194,8 @@ class ResourceGate:
                                                             fetch_missing=False)
             except client_registry.ClientError:
                 client = None
-            if client is None or not client_registry.client_is_listed(self.auth.s, client):
+            if client is None or not client_registry.connection_is_listed(
+                    self.auth.s, client, connection.return_uri):
                 connection = None
         allowed = getattr(self.auth.app, "connection_allowed", None)
         if connection is not None and allowed is not None and not allowed(connection):

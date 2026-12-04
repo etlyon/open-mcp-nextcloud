@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS connections (
     display TEXT NOT NULL,
     sealed BLOB NOT NULL,
     created REAL NOT NULL,
-    last_used REAL NOT NULL
+    last_used REAL NOT NULL,
+    return_uri TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS codes (
     code_hash TEXT PRIMARY KEY,
@@ -171,6 +172,7 @@ class Connection:
     display: dict[str, Any]
     secret: dict[str, Any]
     scope: str = ""
+    return_uri: str = ""
 
 
 @dataclass(frozen=True)
@@ -206,6 +208,9 @@ class Store:
             self._db.close()
             raise StoreError("connection storage has an unsupported schema")
         self._db.executescript(SCHEMA)
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(connections)")}
+        if "return_uri" not in columns:
+            self._db.execute("ALTER TABLE connections ADD COLUMN return_uri TEXT NOT NULL DEFAULT ''")
         if version == 0:
             self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -400,10 +405,10 @@ class Store:
         now = time.time()
         with self._tx() as db:
             db.execute(
-                "INSERT INTO connections(conn_id, app, server, remote_user, client_id, resource, display, sealed, created, last_used) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO connections(conn_id, app, server, remote_user, client_id, resource, display, sealed, created, last_used, return_uri) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (conn_id, app, server, remote_user, client_id, resource, json.dumps(display),
-                 _seal(data_key, binding, secret), now, now))
+                 _seal(data_key, binding, secret), now, now, redirect_uri))
             db.execute(
                 "INSERT INTO codes(code_hash, conn_id, client_id, redirect_uri, code_challenge, resource, scope, wrapped, expires) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -426,6 +431,22 @@ class Store:
             return None
         return Grant(conn_id=row[0], client_id=row[1], resource=row[4], scope=row[5], data_key=data_key,
                      redirect_uri=row[2], code_challenge=row[3], expired=row[7] < time.time())
+
+    def code_redirect(self, code: str) -> str | None:
+        """The return address of a code, without using the code."""
+        if not code:
+            return None
+        row = self._db.execute("SELECT redirect_uri FROM codes WHERE code_hash=?", (digest(code),)).fetchone()
+        return row[0] if row else None
+
+    def refresh_return(self, token: str) -> str | None:
+        """The return address stored for a refresh token's connection, without using the token."""
+        if not token:
+            return None
+        row = self._db.execute(
+            "SELECT connections.return_uri FROM tokens JOIN connections ON connections.conn_id=tokens.conn_id "
+            "WHERE tokens.token_hash=? AND tokens.kind='refresh'", (digest(token),)).fetchone()
+        return row[0] if row and row[0] else None
 
     # ------------------------------------------------------------------ tokens
     def issue_tokens(self, grant: Grant) -> tuple[str, str, int]:
@@ -539,14 +560,15 @@ class Store:
     # ------------------------------------------------------------------ connections
     def get_connection(self, grant: Grant) -> Connection | None:
         row = self._db.execute(
-            "SELECT app, server, remote_user, client_id, resource, display, sealed FROM connections WHERE conn_id=?",
+            "SELECT app, server, remote_user, client_id, resource, display, sealed, return_uri FROM connections WHERE conn_id=?",
             (grant.conn_id,)).fetchone()
         if not row:
             return None
         app, server, user = row[0], row[1], row[2]
         secret = _open(grant.data_key, {"conn": grant.conn_id, "app": app, "server": server, "user": user}, bytes(row[6]))
         return Connection(conn_id=grant.conn_id, app=app, server=server, remote_user=user, client_id=row[3],
-                          resource=row[4], display=json.loads(row[5]), secret=secret, scope=grant.scope or "")
+                          resource=row[4], display=json.loads(row[5]), secret=secret, scope=grant.scope or "",
+                          return_uri=row[7] or "")
 
     def touch(self, conn_id: str) -> None:
         with self._tx() as db:

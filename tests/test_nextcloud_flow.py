@@ -754,6 +754,57 @@ class NextcloudFlow(unittest.TestCase):
         finally:
             self.application.auth.s = saved
 
+    def test_an_unlisted_return_address_stops_when_other_assistants_are_turned_off(self):
+        unlisted = "https://unknown.example/callback"
+        registered = self.client.post("/register", json={"redirect_uris": [CLAUDE_CB, unlisted], "client_name": "Mixed",
+                                                         "token_endpoint_auth_method": "none",
+                                                         "grant_types": ["authorization_code", "refresh_token"]})
+        self.assertEqual(registered.status_code, 201, registered.text)
+        client_id = registered.json()["client_id"]
+        verifier, path, _ = self.to_key_step(client_id, redirect=unlisted)
+        self.client.get(path)
+        FAKE.granted = True
+        polled = self.client.get(path)
+        if polled.status_code == 303:
+            polled = self.client.get(polled.headers["location"])
+        if "allow" in polled.text:
+            allowed = self.client.post(path + "/allow", data={"csrf": csrf_of(polled.text)})
+            self.assertIn(allowed.status_code, (200, 303), allowed.text)
+            polled = allowed if allowed.status_code == 200 else self.client.get(allowed.headers["location"])
+        tokens = self.tokens(client_id, polled.text, verifier, redirect=unlisted)
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        listed_verifier, listed_path, _ = self.to_key_step(client_id)
+        self.client.get(listed_path)
+        FAKE.handed_out = False
+        listed = self.tokens(client_id, self.client.get(listed_path).text, listed_verifier)
+        saved = self.application.auth.s
+        try:
+            self.application.auth.s = replace(saved, other_assistants=False)
+            stopped = self.mcp(tokens["access_token"], "tools/list")
+            self.assertEqual(stopped.status_code, 401)
+            refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                          "refresh_token": tokens["refresh_token"],
+                                                          "client_id": client_id})
+            self.assertEqual(refreshed.status_code, 401, refreshed.text)
+            used = self.application.store._db.execute(
+                "SELECT used FROM tokens WHERE token_hash=? AND kind='refresh'",
+                (digest(tokens["refresh_token"]),)).fetchone()
+            self.assertIsNotNone(used)
+            self.assertIsNone(used[0])
+            self.application.auth.s = saved
+            again = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                      "refresh_token": tokens["refresh_token"],
+                                                      "client_id": client_id})
+            self.assertEqual(again.status_code, 200, again.text)
+            self.application.auth.s = replace(saved, other_assistants=False)
+            self.assertEqual(self.mcp(listed["access_token"], "tools/list").status_code, 200)
+            kept = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                     "refresh_token": listed["refresh_token"],
+                                                     "client_id": client_id})
+            self.assertEqual(kept.status_code, 200, kept.text)
+        finally:
+            self.application.auth.s = saved
+
     def test_a_stopped_code_exchange_can_still_be_finished(self):
         client_id = self.register()
         verifier, path, _ = self.to_key_step(client_id)
