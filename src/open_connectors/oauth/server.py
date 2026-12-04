@@ -430,15 +430,19 @@ class AuthServer:
             redirect_uri = client.redirect_uris[0]
         if not client_registry.redirect_allowed(client, redirect_uri):
             return self._error_page(request, "bad_request")
-        # From here on, errors go back to the assistant (with state and iss), if it is one we know: a stranger's
-        # registration must not make this address send people on to a place of its choice.
+        # From here on, errors go back to the assistant only when this return address is one it lists.
+        # A document on a known host, or a registration, must not send people on to some other address.
         state = q.get("state")
         assistant = client_registry.known_assistant(self.s, client, redirect_uri)
         if assistant is None and not self.s.other_assistants:
             return self._error_page(request, "not_allowed", 403)
+        listed_return = assistant is not None and (
+            redirect_uri in assistant.redirect_uris
+            or (assistant.loopback and client_registry.is_loopback(redirect_uri))
+        )
 
         def refuse(error: str, description: str | None = None) -> Response:
-            if assistant is None:
+            if not listed_return:
                 return self._error_page(request, "bad_request")
             return self._client_redirect(redirect_uri, {"error": error, "error_description": description, "state": state})
 
