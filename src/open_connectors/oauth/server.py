@@ -523,6 +523,7 @@ class AuthServer:
     def _denied(self) -> frozenset[str]:
         return self.s.denied_hosts
 
+    @property
     def _exact(self) -> frozenset[str]:
         """The connector's own host. It stops that name only, not a Nextcloud under the same domain."""
         host = (self.s.public_host or "").lower().rstrip(".")

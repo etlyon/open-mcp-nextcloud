@@ -1,5 +1,6 @@
 import asyncio
 import socket
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -9,6 +10,8 @@ import httpx
 
 from open_connectors import net
 from open_connectors.config import Settings
+from open_connectors.oauth.server import AuthServer
+from open_connectors.store import Store
 
 
 def _answers(*addresses: str):
@@ -177,6 +180,36 @@ class ResolverLimits(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(net.AddressError) as caught:
                     await denied.handle_async_request(httpx.Request("GET", target))
                 self.assertEqual(caught.exception.code, "not_public")
+
+    async def test_the_sign_in_passes_its_own_host_as_a_set(self):
+        """The sign-in passes its own host the same way it passes the deny list, and the lookup still runs."""
+        box = tempfile.TemporaryDirectory()
+        settings = Settings(
+            public_url="https://Example.COM.", state_dir=Path(box.name), source_url="https://example.org/source",
+        )
+        auth = AuthServer(settings, Store(Path(box.name) / "x.sqlite"), type("App", (), {"NAME": "nextcloud"})())
+        looked_up: list[str] = []
+
+        def lookup(host, *_args, **_kwargs):
+            looked_up.append(host)
+            return _answers("8.8.8.8")
+
+        async def capture(_transport, _request):
+            return httpx.Response(200, content=b"ok")
+
+        with (
+            patch.object(socket, "getaddrinfo", side_effect=lookup),
+            patch.object(httpx.AsyncHTTPTransport, "handle_async_request", capture),
+        ):
+            transport = net.PinnedTransport(exact_hosts=auth._exact)
+            response = await transport.handle_async_request(httpx.Request("GET", "https://cloud.example.com/status.php"))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(looked_up, ["cloud.example.com"])
+            with self.assertRaises(net.AddressError) as caught:
+                await transport.handle_async_request(httpx.Request("GET", "https://example.com/status.php"))
+            self.assertEqual(caught.exception.code, "not_public")
+        self.assertEqual(looked_up, ["cloud.example.com"])
+        self.assertEqual(auth._exact, frozenset({"example.com"}))
 
 
 if __name__ == "__main__":
