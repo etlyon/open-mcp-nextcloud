@@ -31,7 +31,9 @@ def _adapter() -> Any:
 def _tools_app(settings: config_module.Settings) -> Any:
     """The app's tools as an ASGI app at ``/mcp``. Imported after the environment is set."""
     from open_connectors.apps.nextcloud import tools as nextcloud_tools
-    nextcloud_tools.DENIED_HOSTS = settings.denied_hosts | {settings.public_host}
+    nextcloud_tools.DENIED_HOSTS = settings.denied_hosts
+    host = (settings.public_host or "").lower().rstrip(".")
+    nextcloud_tools.EXACT_HOSTS = frozenset({host}) if host else frozenset()
     nextcloud_tools.startup_check()
     return nextcloud_tools.mcp.http_app(path="/mcp", json_response=True, stateless_http=True)
 

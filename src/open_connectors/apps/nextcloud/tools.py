@@ -60,7 +60,8 @@ LOGGER = logging.getLogger("open_connectors.apps.nextcloud")
 APP = "nextcloud"
 CONNECT_TOOL = "nextcloud_connect"           # never registered: people connect on the sign-in pages
 
-DENIED_HOSTS: frozenset[str] = frozenset()   # set once at start from the settings
+DENIED_HOSTS: frozenset[str] = frozenset()   # set once at start from the settings; a name also stops every name under it
+EXACT_HOSTS: frozenset[str] = frozenset()    # the connector's own host: that exact name only
 TRANSPORT: httpx.AsyncBaseTransport | None = None   # tests only (an in-process fake Nextcloud)
 
 DAV_FILES_PREFIX = "/remote.php/dav/files/"
@@ -169,8 +170,8 @@ def _auth() -> httpx.BasicAuth:
 
 def _client(timeout: float) -> httpx.AsyncClient:
     auth = _auth()
-    client = net.client_for(timeout=timeout, denied_hosts=DENIED_HOSTS, headers=dict(DAV_HEADERS),
-                            transport=TRANSPORT)
+    client = net.client_for(timeout=timeout, denied_hosts=DENIED_HOSTS, exact_hosts=EXACT_HOSTS,
+                            headers=dict(DAV_HEADERS), transport=TRANSPORT)
     client.auth = auth
     return client
 

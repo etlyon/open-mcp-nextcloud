@@ -13,7 +13,7 @@ Copy `config.example.toml` to `connector.toml` and set your own values. Nothing 
 | `state_dir` | Where the connector keeps its database. Leave `/data` |
 | `allowed_servers` | The only Nextcloud servers people may connect (exact). Empty: any public Nextcloud |
 | `other_assistants` | `false`: only the assistants the connector knows. `true`: any other one, after the person's explicit Allow |
-| `denied_hosts` | Hosts the connector must never call |
+| `denied_hosts` | Hosts the connector must never call. A name here also stops every name under it. The connector's own address is refused only as that exact name, so a Nextcloud under that domain can still be connected |
 
 To limit what one person's assistant may do, set `OPEN_CONNECTORS_ACCOUNTS_DIR` to a folder on this machine and put `policy.yaml` in `<that folder>/<host>/<user-id>/`. The host is the Nextcloud address without `https://`, in lower case. The user id is the one Nextcloud uses for that person, not the display name. The file holds lists named `deny`, `ask` and `allow`, each a list of tool names. A tool in `deny` is hidden and refused. The same file still applies after the person connects again. If the variable is unset, the usual rules stay. If it is set and that folder is not there, every tool is refused. A person with no file keeps the usual rules.
 

@@ -521,7 +521,12 @@ class AuthServer:
 
     @property
     def _denied(self) -> frozenset[str]:
-        return self.s.denied_hosts | {self.s.public_host}
+        return self.s.denied_hosts
+
+    def _exact(self) -> frozenset[str]:
+        """The connector's own host. It stops that name only, not a Nextcloud under the same domain."""
+        host = (self.s.public_host or "").lower().rstrip(".")
+        return frozenset({host}) if host else frozenset()
 
     def _render(self, request: Request, flow_id: str, flow: dict[str, Any], error: str = "", value: str = "",
                 status: int = 200) -> Response:
@@ -597,7 +602,7 @@ class AuthServer:
                 answer.headers["Retry-After"] = "600"
                 return answer
             try:
-                started = await self.app.start_login(flow["server_url"], denied_hosts=self._denied)
+                started = await self.app.start_login(flow["server_url"], denied_hosts=self._denied, exact_hosts=self._exact)
             except (net.AddressError, self.app.CheckError) as exc:
                 flow["error_detail"] = getattr(exc, "detail", "") or ""
                 self.store.update_flow(flow_id, flow)
@@ -650,7 +655,7 @@ class AuthServer:
 
         try:
             poll_token = self.store.open_flow_value(flow_id, cookie_key, login.get("poll", ""))["poll_token"]
-            granted = await self.app.poll_login(flow["server_url"], poll_token, denied_hosts=self._denied)
+            granted = await self.app.poll_login(flow["server_url"], poll_token, denied_hosts=self._denied, exact_hosts=self._exact)
         except (StoreError, KeyError, net.AddressError, self.app.CheckError) as exc:
             current = current_waiting_flow()
             if current is None:
@@ -677,7 +682,7 @@ class AuthServer:
             return self._render(request, flow_id, flow)  # still waiting
         login_name, key = granted
         try:
-            identity = await self.app.identify(flow["server_url"], key, login_name, denied_hosts=self._denied)
+            identity = await self.app.identify(flow["server_url"], key, login_name, denied_hosts=self._denied, exact_hosts=self._exact)
         except Exception as exc:
             current = current_waiting_flow()
             # Granted but unusable: do not leave the new secret alive in the app.
@@ -739,7 +744,7 @@ class AuthServer:
         self._stop_waiting(flow.get("server_host", ""), flow_id)
         try:
             poll_token = self.store.open_flow_value(flow_id, cookie_key, login.get("poll", ""))["poll_token"]
-            granted = await self.app.poll_login(server_url, poll_token, denied_hosts=self._denied)
+            granted = await self.app.poll_login(server_url, poll_token, denied_hosts=self._denied, exact_hosts=self._exact)
         except Exception as exc:              # leaving goes ahead whatever the app answers
             LOG.info("pending login not collected app=%s error=%s", self.app.NAME, type(exc).__name__)
             return
@@ -786,7 +791,7 @@ class AuthServer:
         except net.AddressError as exc:
             return self._render(request, flow_id, flow, error=exc.code, value=typed, status=400)
         try:
-            server = await self.app.check_address(typed, denied_hosts=self._denied)
+            server = await self.app.check_address(typed, denied_hosts=self._denied, exact_hosts=self._exact)
         except (net.AddressError, self.app.CheckError) as exc:
             flow["error_detail"] = getattr(exc, "detail", "") or ""
             return self._render(request, flow_id, flow, error=exc.code, value=typed, status=400)
@@ -834,7 +839,7 @@ class AuthServer:
                 answer.headers["Retry-After"] = str(max(1, int(refused_window)))
                 return answer
         try:
-            identity = await self.app.identify(flow["server_url"], key, database, denied_hosts=self._denied)
+            identity = await self.app.identify(flow["server_url"], key, database, denied_hosts=self._denied, exact_hosts=self._exact)
         except self.app.CheckError as exc:
             if extra_field == "user":
                 flow["user"] = database
@@ -1107,7 +1112,7 @@ class AuthServer:
         if hook is None:
             return
         try:
-            done = await hook(server_url, secret, denied_hosts=self._denied)
+            done = await hook(server_url, secret, denied_hosts=self._denied, exact_hosts=self._exact)
         except Exception as exc:              # a disconnect goes ahead whatever the app answers
             LOG.warning("disconnect hook failed app=%s error=%s", self.app.NAME, type(exc).__name__)
             return

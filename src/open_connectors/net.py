@@ -215,11 +215,13 @@ class PinnedTransport(httpx.AsyncBaseTransport):
     """
 
     def __init__(self, *, denied_hosts: frozenset[str] = frozenset(), verify: bool | str = True,
-                 allowed_hosts: frozenset[str] = frozenset()):
+                 allowed_hosts: frozenset[str] = frozenset(), exact_hosts: frozenset[str] = frozenset()):
         # trust_env stays off on the transport itself. The client's flag does not apply to a
         # transport the caller supplies, and the default would honour SSL_CERT_FILE / SSL_CERT_DIR.
         self._inner = httpx.AsyncHTTPTransport(verify=verify, retries=0, http2=False, trust_env=False)
-        self._denied = frozenset(h.lower() for h in denied_hosts)
+        # A denied host also stops every name under it. An exact host stops only that name.
+        self._denied = frozenset(h.lower().rstrip(".") for h in denied_hosts if h)
+        self._exact = frozenset(h.lower().rstrip(".") for h in exact_hosts if h)
         # An app that talks to fixed hosts only (``allowed_hosts``): any other host is refused before any DNS lookup.
         self._allowed = frozenset(h.lower() for h in allowed_hosts)
 
@@ -230,7 +232,7 @@ class PinnedTransport(httpx.AsyncBaseTransport):
             raise AddressError("not_https")
         if self._allowed and host not in self._allowed:
             raise AddressError("not_public")
-        if host in self._denied or any(host.endswith("." + d) for d in self._denied):
+        if host in self._exact or host in self._denied or any(host.endswith("." + d) for d in self._denied):
             raise AddressError("not_public")
         ips = await resolve_public(host)
         last_error: Exception | None = None
@@ -306,6 +308,7 @@ def client_for(
     headers: dict[str, str] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     allowed_hosts: frozenset[str] = frozenset(),
+    exact_hosts: frozenset[str] = frozenset(),
 ) -> httpx.AsyncClient:
     """An HTTP client that can only reach checked public https hosts.
 
@@ -316,7 +319,7 @@ def client_for(
     request_headers = httpx.Headers(headers or {})
     request_headers["Accept-Encoding"] = "identity"
     guarded_transport = transport or PinnedTransport(
-        denied_hosts=denied_hosts, allowed_hosts=allowed_hosts,
+        denied_hosts=denied_hosts, allowed_hosts=allowed_hosts, exact_hosts=exact_hosts,
     )
     return httpx.AsyncClient(
         transport=_DeadlineTransport(guarded_transport, timeout),

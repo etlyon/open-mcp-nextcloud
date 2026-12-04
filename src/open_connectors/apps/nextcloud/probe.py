@@ -110,8 +110,10 @@ def _json_or_none(body: bytes) -> Any:
 
 
 def _client(*, denied_hosts: frozenset[str], transport: httpx.AsyncBaseTransport | None,
-            timeout: float = net.DEFAULT_TIMEOUT, headers: dict[str, str] | None = None) -> httpx.AsyncClient:
+            timeout: float = net.DEFAULT_TIMEOUT, headers: dict[str, str] | None = None,
+            exact_hosts: frozenset[str] = frozenset()) -> httpx.AsyncClient:
     return net.client_for(timeout=timeout, denied_hosts=denied_hosts, transport=transport,
+                          exact_hosts=exact_hosts,
                           headers={"User-Agent": USER_AGENT, **(headers or {})})
 
 
@@ -137,11 +139,12 @@ def _major(version: object) -> int | None:
 
 
 async def check_address(raw: str, *, transport: httpx.AsyncBaseTransport | None = None,
-                        denied_hosts: frozenset[str] = frozenset()) -> NextcloudServer:
+                        denied_hosts: frozenset[str] = frozenset(),
+                        exact_hosts: frozenset[str] = frozenset()) -> NextcloudServer:
     """Is this a usable Nextcloud? Raises :class:`net.AddressError` or :class:`NextcloudCheckError`."""
     origin = root_origin(raw)
     async with _client(denied_hosts=denied_hosts, transport=transport, timeout=net.PROBE_TIMEOUT,
-                       headers={"Accept": "application/json"}) as client:
+                       exact_hosts=exact_hosts, headers={"Accept": "application/json"}) as client:
         status, body = await _send(client, "GET", origin.join(STATUS_PATH))
     if 300 <= status < 400:
         raise NextcloudCheckError("redirect")
@@ -176,10 +179,12 @@ def _same_server(url: object, origin: net.Origin, paths: tuple[str, ...]) -> boo
 
 
 async def start_login(server_url: str, *, transport: httpx.AsyncBaseTransport | None = None,
-                      denied_hosts: frozenset[str] = frozenset()) -> LoginStart:
+                      denied_hosts: frozenset[str] = frozenset(),
+                      exact_hosts: frozenset[str] = frozenset()) -> LoginStart:
     """Start one Login Flow v2 on the checked server. Raises :class:`NextcloudCheckError`."""
     origin = root_origin(server_url)
-    async with _client(denied_hosts=denied_hosts, transport=transport, headers={"Accept": "application/json"}) as client:
+    async with _client(denied_hosts=denied_hosts, transport=transport, exact_hosts=exact_hosts,
+                       headers={"Accept": "application/json"}) as client:
         status, body = await _send(client, "POST", origin.join(LOGIN_START_PATH))
     if 300 <= status < 400:
         raise NextcloudCheckError("redirect")
@@ -225,7 +230,8 @@ def _clean_app_password(value: object) -> str | None:
 
 
 async def poll_login(server_url: str, poll_token: str, *, transport: httpx.AsyncBaseTransport | None = None,
-                     denied_hosts: frozenset[str] = frozenset()) -> tuple[str, str] | None:
+                     denied_hosts: frozenset[str] = frozenset(),
+                     exact_hosts: frozenset[str] = frozenset()) -> tuple[str, str] | None:
     """``(loginName, appPassword)`` once the person granted access; None while they have not.
 
     Nextcloud answers 200 exactly once. Its ``server`` field is ignored: the
@@ -234,7 +240,8 @@ async def poll_login(server_url: str, poll_token: str, *, transport: httpx.Async
     if not _TOKEN.fullmatch(poll_token or ""):
         raise NextcloudCheckError("login_failed")
     origin = root_origin(server_url)
-    async with _client(denied_hosts=denied_hosts, transport=transport, headers={"Accept": "application/json"}) as client:
+    async with _client(denied_hosts=denied_hosts, transport=transport, exact_hosts=exact_hosts,
+                       headers={"Accept": "application/json"}) as client:
         status, body = await _send(client, "POST", origin.join(LOGIN_POLL_PATH), data={"token": poll_token})
     if status == 404:
         return None
@@ -254,7 +261,8 @@ async def poll_login(server_url: str, poll_token: str, *, transport: httpx.Async
 
 async def identify(server_url: str, app_password: str, login_name: str, *,
                    transport: httpx.AsyncBaseTransport | None = None,
-                   denied_hosts: frozenset[str] = frozenset()) -> NextcloudIdentity:
+                   denied_hosts: frozenset[str] = frozenset(),
+                   exact_hosts: frozenset[str] = frozenset()) -> NextcloudIdentity:
     """Who does this credential act as? Raises :class:`NextcloudCheckError`."""
     name = _clean_login_name(login_name)
     if name is None:
@@ -263,7 +271,8 @@ async def identify(server_url: str, app_password: str, login_name: str, *,
     if password is None:
         raise NextcloudCheckError("bad_password")
     origin = root_origin(server_url)
-    async with _client(denied_hosts=denied_hosts, transport=transport, headers=OCS_HEADERS) as client:
+    async with _client(denied_hosts=denied_hosts, transport=transport, exact_hosts=exact_hosts,
+                       headers=OCS_HEADERS) as client:
         client.auth = httpx.BasicAuth(name, password)
         status, body = await _send(client, "GET", origin.join(OCS_USER_PATH), max_bytes=256 * 1024)
     if status in (401, 403):
@@ -293,14 +302,16 @@ async def identify(server_url: str, app_password: str, login_name: str, *,
 
 async def delete_app_password(server_url: str, login_name: str, app_password: str, *,
                               transport: httpx.AsyncBaseTransport | None = None,
-                              denied_hosts: frozenset[str] = frozenset()) -> bool:
+                              denied_hosts: frozenset[str] = frozenset(),
+                              exact_hosts: frozenset[str] = frozenset()) -> bool:
     """Delete this app password in Nextcloud (the request authenticates with it). True when gone.
 
     Never raises: a disconnect goes ahead whatever Nextcloud answers.
     """
     try:
         origin = root_origin(server_url)
-        async with _client(denied_hosts=denied_hosts, transport=transport, headers=OCS_HEADERS) as client:
+        async with _client(denied_hosts=denied_hosts, transport=transport, exact_hosts=exact_hosts,
+                           headers=OCS_HEADERS) as client:
             client.auth = httpx.BasicAuth(login_name, app_password)
             status, _ = await _send(client, "DELETE", origin.join(OCS_APP_PASSWORD_PATH))
     except (NextcloudCheckError, net.AddressError, httpx.HTTPError, ValueError):

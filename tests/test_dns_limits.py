@@ -2,11 +2,13 @@ import asyncio
 import socket
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
 from open_connectors import net
+from open_connectors.config import Settings
 
 
 def _answers(*addresses: str):
@@ -139,6 +141,41 @@ class ResolverLimits(unittest.IsolatedAsyncioTestCase):
             for target in (request, httpx.Request("GET", f"https://{child}/status.php")):
                 with self.assertRaises(net.AddressError) as caught:
                     await denied.handle_async_request(target)
+                self.assertEqual(caught.exception.code, "not_public")
+
+    async def test_the_connectors_own_name_does_not_block_a_name_under_it(self):
+        """A listed Nextcloud under the connector's domain is reachable. A denied host still covers names under it."""
+        own = "example.com"
+        settings = Settings(
+            public_url=f"https://{own}", state_dir=Path("."), source_url="https://example.org/source",
+            allowed_servers=frozenset({"cloud.example.com"}),
+        )
+        self.assertTrue(settings.server_allowed("cloud.example.com"))
+        try:
+            transport = net.PinnedTransport(exact_hosts=frozenset({settings.public_host}))
+        except TypeError:
+            transport = net.PinnedTransport(denied_hosts=frozenset({settings.public_host}))
+
+        def lookup(host, *_args, **_kwargs):
+            return _answers("8.8.8.8")
+
+        async def capture(_transport, request):
+            return httpx.Response(200, content=b"ok")
+
+        with (
+            patch.object(socket, "getaddrinfo", side_effect=lookup),
+            patch.object(httpx.AsyncHTTPTransport, "handle_async_request", capture),
+        ):
+            response = await transport.handle_async_request(httpx.Request("GET", "https://cloud.example.com/status.php"))
+            self.assertEqual(response.status_code, 200)
+            with self.assertRaises(net.AddressError) as caught:
+                await transport.handle_async_request(httpx.Request("GET", "https://example.com/status.php"))
+            self.assertEqual(caught.exception.code, "not_public")
+
+            denied = net.PinnedTransport(denied_hosts=frozenset({"blocked.example"}))
+            for target in ("https://blocked.example/status.php", "https://files.blocked.example/status.php"):
+                with self.assertRaises(net.AddressError) as caught:
+                    await denied.handle_async_request(httpx.Request("GET", target))
                 self.assertEqual(caught.exception.code, "not_public")
 
 

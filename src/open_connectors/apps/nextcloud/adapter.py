@@ -26,17 +26,20 @@ REFUSED_SECRET_LIMIT = 3              # repeated refused pastes close locally fo
 REFUSED_SECRET_WINDOW = 600.0
 
 
-async def check_address(typed: str, *, denied_hosts: frozenset[str] = frozenset()) -> probe.NextcloudServer:
-    return await probe.check_address(typed, denied_hosts=denied_hosts, transport=TRANSPORT)
+async def check_address(typed: str, *, denied_hosts: frozenset[str] = frozenset(),
+                        exact_hosts: frozenset[str] = frozenset()) -> probe.NextcloudServer:
+    return await probe.check_address(typed, denied_hosts=denied_hosts, exact_hosts=exact_hosts, transport=TRANSPORT)
 
 
-async def start_login(server_url: str, *, denied_hosts: frozenset[str] = frozenset()) -> probe.LoginStart:
-    return await probe.start_login(server_url, denied_hosts=denied_hosts, transport=TRANSPORT)
+async def start_login(server_url: str, *, denied_hosts: frozenset[str] = frozenset(),
+                      exact_hosts: frozenset[str] = frozenset()) -> probe.LoginStart:
+    return await probe.start_login(server_url, denied_hosts=denied_hosts, exact_hosts=exact_hosts, transport=TRANSPORT)
 
 
 async def poll_login(server_url: str, poll_token: str, *,
-                     denied_hosts: frozenset[str] = frozenset()) -> tuple[str, str] | None:
-    return await probe.poll_login(server_url, poll_token, denied_hosts=denied_hosts, transport=TRANSPORT)
+                     denied_hosts: frozenset[str] = frozenset(),
+                     exact_hosts: frozenset[str] = frozenset()) -> tuple[str, str] | None:
+    return await probe.poll_login(server_url, poll_token, denied_hosts=denied_hosts, exact_hosts=exact_hosts, transport=TRANSPORT)
 
 
 def login_url(server_url: str, flow_token: str) -> str:
@@ -44,18 +47,22 @@ def login_url(server_url: str, flow_token: str) -> str:
 
 
 async def identify(server_url: str, key: str, user: str, *,
-                   denied_hosts: frozenset[str] = frozenset()) -> probe.NextcloudIdentity:
+                   denied_hosts: frozenset[str] = frozenset(),
+                   exact_hosts: frozenset[str] = frozenset()) -> probe.NextcloudIdentity:
     """``key`` is the app password, ``user`` the login name (pasted, or granted by the login flow)."""
-    return await probe.identify(server_url, key, user, denied_hosts=denied_hosts, transport=TRANSPORT)
+    return await probe.identify(server_url, key, user, denied_hosts=denied_hosts, exact_hosts=exact_hosts, transport=TRANSPORT)
 
 
 async def on_disconnect(server_url: str, secret: dict[str, Any], *,
-                        denied_hosts: frozenset[str] = frozenset()) -> bool:
+                        denied_hosts: frozenset[str] = frozenset(),
+                        exact_hosts: frozenset[str] = frozenset()) -> bool:
     """Delete this connection's app password in Nextcloud. Never raises."""
     login_name, app_password = secret.get("login_name"), secret.get("app_password")
     if not isinstance(login_name, str) or not isinstance(app_password, str):
         return False
-    return await probe.delete_app_password(server_url, login_name, app_password, denied_hosts=denied_hosts, transport=TRANSPORT)
+    return await probe.delete_app_password(
+        server_url, login_name, app_password, denied_hosts=denied_hosts, exact_hosts=exact_hosts, transport=TRANSPORT,
+    )
 
 
 def open_url(server_url: str) -> str:
