@@ -1000,30 +1000,46 @@ class AuthServer:
             verifier = str(form.get("code_verifier", ""))
             if not _pkce_piece(verifier):
                 return self._token_error("invalid_grant", description="PKCE verification failed")
-            grant = self.store.take_code(str(form.get("code", "")))
-            if grant is None:
+            # The code is deleted in the same commit as the new pair. A stop between them puts the code back.
+            reason = "missing"
+            issued = None
+            with self.store._tx():
+                grant = self.store.take_code(str(form.get("code", "")))
+                if grant is None:
+                    reason = "missing"
+                elif grant.expired:
+                    reason = "expired"
+                elif grant.client_id != client.client_id or str(form.get("redirect_uri", grant.redirect_uri)) != grant.redirect_uri:
+                    reason = "mismatch"
+                elif not _text_equal(_b64url_sha256(verifier), grant.code_challenge):
+                    reason = "pkce"
+                elif (resource := form.get("resource")) and resource != grant.resource:
+                    reason = "resource"
+                else:
+                    reason = ""
+                    issued = self.store.issue_tokens(grant)
+            if reason == "missing":
                 return self._token_error("invalid_grant")
-            if grant.expired:
-                await self._drop_connection(grant)
-                return self._token_error("invalid_grant")
-            # The code is used up: on any refusal below, its connection can never be opened again. Drop it,
-            # with the app's disconnect (the app password granted moments ago must not stay alive).
-            if grant.client_id != client.client_id or str(form.get("redirect_uri", grant.redirect_uri)) != grant.redirect_uri:
-                await self._drop_connection(grant)
-                return self._token_error("invalid_grant")
-            if not _text_equal(_b64url_sha256(verifier), grant.code_challenge):
-                await self._drop_connection(grant)
-                return self._token_error("invalid_grant", description="PKCE verification failed")
-            resource = form.get("resource")
-            if resource and resource != grant.resource:
+            if reason == "resource":
                 await self._drop_connection(grant)
                 return self._token_error("invalid_target")
-            access, refresh, ttl = self.store.issue_tokens(grant)
+            if reason:
+                # The code is used up: its connection can never be opened again. Drop it, with the app's
+                # disconnect (the app password granted moments ago must not stay alive).
+                await self._drop_connection(grant)
+                if reason == "pkce":
+                    return self._token_error("invalid_grant", description="PKCE verification failed")
+                return self._token_error("invalid_grant")
+            access, refresh, ttl = issued
             self.limits.release("token", ip, reservation)
             return self._token_response(access, refresh, ttl, grant.scope)
         if grant_type == "refresh_token":
             resource = form.get("resource") or None
-            grant = self.store.rotate_refresh(str(form.get("refresh_token", "")), client.client_id, resource)
+            issued = None
+            with self.store._tx():
+                grant = self.store.rotate_refresh(str(form.get("refresh_token", "")), client.client_id, resource)
+                if grant is not None and not grant.reused and not grant.mismatched:
+                    issued = self.store.issue_tokens(grant)
             if grant is None:
                 return self._token_error("invalid_grant")
             if grant.reused:
@@ -1031,7 +1047,7 @@ class AuthServer:
                 return self._token_error("invalid_grant")
             if grant.mismatched:
                 return self._token_error("invalid_target")
-            access, refresh, ttl = self.store.issue_tokens(grant)
+            access, refresh, ttl = issued
             self.limits.release("token", ip, reservation)
             return self._token_response(access, refresh, ttl, grant.scope)
         return self._token_error("unsupported_grant_type")

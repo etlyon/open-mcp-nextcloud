@@ -194,6 +194,7 @@ class Store:
     def __init__(self, path: str | os.PathLike[str]):
         self._path = str(path)
         self._lock = threading.RLock()
+        self._tx_depth = 0
         if not Path(self._path).exists():
             fd = os.open(self._path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
             os.close(fd)
@@ -208,19 +209,28 @@ class Store:
             self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _tx(self):
+        """One write transaction. A nested call joins the transaction already open."""
         store = self
 
         class _Tx:
             def __enter__(self):
-                store._lock.acquire()
-                store._db.execute("BEGIN IMMEDIATE")
+                if store._tx_depth == 0:
+                    store._lock.acquire()
+                    try:
+                        store._db.execute("BEGIN IMMEDIATE")
+                    except BaseException:
+                        store._lock.release()
+                        raise
+                store._tx_depth += 1
                 return store._db
 
             def __exit__(self, exc_type, exc, tb):
-                try:
-                    store._db.execute("ROLLBACK" if exc_type else "COMMIT")
-                finally:
-                    store._lock.release()
+                store._tx_depth -= 1
+                if store._tx_depth == 0:
+                    try:
+                        store._db.execute("ROLLBACK" if exc_type else "COMMIT")
+                    finally:
+                        store._lock.release()
                 return False
 
         return _Tx()

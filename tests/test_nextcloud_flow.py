@@ -686,6 +686,60 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(self.mcp(retried.json()["access_token"], "tools/list").status_code, 200)
         self.assertEqual(FAKE.deleted, [])
 
+    def test_a_stopped_code_exchange_can_still_be_finished(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        page = self.client.get(path).text
+        code = parse_qs(urlsplit(back_link(page)).query)["code"][0]
+        original = self.application.store.issue_tokens
+
+        def stop_once(grant):
+            self.application.store.issue_tokens = original
+            raise RuntimeError("stood-in stop before the new pair")
+
+        self.application.store.issue_tokens = stop_once
+        stopped = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                                    "redirect_uri": CLAUDE_CB, "code_verifier": verifier,
+                                                    "client_id": client_id})
+        self.assertEqual(stopped.status_code, 400, stopped.text)
+        self.assertEqual(FAKE.deleted, [])
+        finished = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                                     "redirect_uri": CLAUDE_CB, "code_verifier": verifier,
+                                                     "client_id": client_id})
+        self.assertEqual(finished.status_code, 200, finished.text)
+        self.assertEqual(self.mcp(finished.json()["access_token"], "tools/list").status_code, 200)
+
+    def test_a_stopped_refresh_keeps_the_sign_in(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+        original = self.application.store.issue_tokens
+
+        def stop_once(grant):
+            self.application.store.issue_tokens = original
+            raise RuntimeError("stood-in stop before the new pair")
+
+        self.application.store.issue_tokens = stop_once
+        stopped = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": client_id})
+        self.assertEqual(stopped.status_code, 400, stopped.text)
+        self.application.store._db.execute(
+            "UPDATE tokens SET used=? WHERE kind='refresh' AND used IS NOT NULL", (time.time() - 61,))
+        retried = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": client_id})
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(FAKE.deleted, [])
+        self.assertIn(granted, FAKE.passwords)
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        self.assertEqual(self.mcp(retried.json()["access_token"], "tools/list").status_code, 200)
+
     def test_refused_refresh_resource_leaves_existing_tokens_usable(self):
         client_id = self.register()
         verifier, path, _ = self.to_key_step(client_id)
