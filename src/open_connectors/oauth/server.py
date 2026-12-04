@@ -1012,14 +1012,14 @@ class AuthServer:
             self.limits.release("token", ip, reservation)
             return self._token_response(access, refresh, ttl, grant.scope)
         if grant_type == "refresh_token":
-            grant = self.store.rotate_refresh(str(form.get("refresh_token", "")), client.client_id)
+            resource = form.get("resource") or None
+            grant = self.store.rotate_refresh(str(form.get("refresh_token", "")), client.client_id, resource)
             if grant is None:
                 return self._token_error("invalid_grant")
             if grant.reused:
                 await self._drop_connection(grant)
                 return self._token_error("invalid_grant")
-            resource = form.get("resource")
-            if resource and resource != grant.resource:
+            if grant.mismatched:
                 return self._token_error("invalid_target")
             access, refresh, ttl = self.store.issue_tokens(grant)
             self.limits.release("token", ip, reservation)

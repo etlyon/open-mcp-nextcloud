@@ -186,6 +186,7 @@ class Grant:
     code_challenge: str = ""
     expired: bool = False
     reused: bool = False
+    mismatched: bool = False
 
 
 class Store:
@@ -420,8 +421,13 @@ class Store:
             return None
         return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key, family=row[6])
 
-    def rotate_refresh(self, token: str, client_id: str) -> Grant | None:
-        """Use a refresh token once. Reuse of a used one kills its whole family."""
+    def rotate_refresh(self, token: str, client_id: str, resource: str | None = None) -> Grant | None:
+        """Use a refresh token once. Reuse of a used one kills its whole family.
+
+        A different resource refuses this request only. The refresh value stays unused and its
+        access tokens stay, so a later refresh with the resource that was granted still works.
+        """
+        mismatched = False
         with self._tx() as db:
             row = db.execute("SELECT conn_id, client_id, resource, scope, family, expires, used, wrapped FROM tokens "
                              "WHERE token_hash=? AND kind='refresh'", (digest(token),)).fetchone()
@@ -432,9 +438,14 @@ class Store:
                 db.execute("DELETE FROM tokens WHERE family=?", (row[4],))
             elif row[1] != client_id or row[5] < time.time():
                 return None
+            elif resource and resource != row[2]:
+                mismatched = True
             else:
                 db.execute("UPDATE tokens SET used=? WHERE token_hash=?", (time.time(), digest(token)))
                 db.execute("DELETE FROM tokens WHERE family=? AND kind='access'", (row[4],))
+        if mismatched:
+            return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=b"",
+                         family=row[4], mismatched=True)
         try:
             data_key = _unwrap(token, bytes(row[7]))
         except StoreError:
