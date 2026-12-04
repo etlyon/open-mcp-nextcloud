@@ -579,6 +579,33 @@ class NextcloudFlow(unittest.TestCase):
                 self.assertEqual(r.status_code, 400)
                 self.assertEqual(FAKE.deleted, [FAKE.granted_password])
 
+    def test_accented_code_challenge_is_refused_at_authorize(self):
+        client_id = self.register()
+        refused = self.client.get("/authorize", params={
+            "response_type": "code", "client_id": client_id, "redirect_uri": CLAUDE_CB,
+            "code_challenge": "é" + ("a" * 42), "code_challenge_method": "S256",
+            "state": "st-1", "resource": f"{PUBLIC}/mcp", "scope": "read"})
+        self.assertEqual(refused.status_code, 303, refused.text)
+        self.assertIn("error=invalid_request", refused.headers["location"])
+        self.assertTrue(refused.headers["location"].startswith(CLAUDE_CB))
+
+    def test_accented_code_verifier_is_refused_before_the_code_is_used(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        page = self.client.get(path).text
+        code = parse_qs(urlsplit(back_link(page)).query)["code"][0]
+        bad = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                                "redirect_uri": CLAUDE_CB, "code_verifier": "é" + ("a" * 42),
+                                                "client_id": client_id})
+        self.assertEqual(bad.status_code, 400, bad.text)
+        self.assertEqual(FAKE.deleted, [])
+        good = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                                 "redirect_uri": CLAUDE_CB, "code_verifier": verifier,
+                                                 "client_id": client_id})
+        self.assertEqual(good.status_code, 200, good.text)
+
     def test_expired_code_exchange_deletes_the_app_password(self):
         client_id = self.register()
         verifier, path, _ = self.to_key_step(client_id)

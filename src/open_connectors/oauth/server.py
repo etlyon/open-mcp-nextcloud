@@ -214,6 +214,14 @@ def client_ip(request: Request) -> str:
     return str(parsed)
 
 
+# RFC 7636: a code verifier is 43 to 128 unreserved characters. The S256 challenge is the same set.
+_PKCE_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+
+def _pkce_piece(value: str) -> bool:
+    return 43 <= len(value) <= 128 and all(character in _PKCE_ALPHABET for character in value)
+
+
 def _b64url_sha256(value: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(value.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
@@ -437,7 +445,7 @@ class AuthServer:
         if q.get("response_type") != "code":
             return refuse("unsupported_response_type")
         challenge, method = q.get("code_challenge", ""), q.get("code_challenge_method", "")
-        if not challenge or method != "S256" or not (43 <= len(challenge) <= 128):
+        if method != "S256" or not _pkce_piece(challenge):
             return refuse("invalid_request", "PKCE S256 is required")
         resource = q.get("resource") or f"{self.s.public_url}/mcp"
         valid, fixed_host = self.parse_resource(resource)
@@ -989,6 +997,9 @@ class AuthServer:
             return client
         grant_type = form.get("grant_type")
         if grant_type == "authorization_code":
+            verifier = str(form.get("code_verifier", ""))
+            if not _pkce_piece(verifier):
+                return self._token_error("invalid_grant", description="PKCE verification failed")
             grant = self.store.take_code(str(form.get("code", "")))
             if grant is None:
                 return self._token_error("invalid_grant")
@@ -1000,8 +1011,7 @@ class AuthServer:
             if grant.client_id != client.client_id or str(form.get("redirect_uri", grant.redirect_uri)) != grant.redirect_uri:
                 await self._drop_connection(grant)
                 return self._token_error("invalid_grant")
-            verifier = str(form.get("code_verifier", ""))
-            if not (43 <= len(verifier) <= 128) or not hmac.compare_digest(_b64url_sha256(verifier), grant.code_challenge):
+            if not _text_equal(_b64url_sha256(verifier), grant.code_challenge):
                 await self._drop_connection(grant)
                 return self._token_error("invalid_grant", description="PKCE verification failed")
             resource = form.get("resource")
