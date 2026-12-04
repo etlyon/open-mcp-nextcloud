@@ -145,6 +145,20 @@ def _public_address(ip_str: str) -> bool:
     return ip in _IPV6_GLOBAL and not ip.is_site_local and not ip.is_reserved and ip not in _IPV6_SEGMENT_ROUTING
 
 
+def _ascii_host(url: httpx.URL) -> str:
+    """ASCII form of the host, shared by the lookup, TLS and the allow and deny lists.
+
+    ``url.host`` turns a name that begins with ``xn--`` back into letters. The
+    raw host is the form that was in the address.
+    """
+    raw = url.raw_host or b""
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return ""
+    return text.lower().rstrip(".")
+
+
 def _is_ip_literal(host: str) -> bool:
     candidate = host.strip("[]")
     try:
@@ -211,7 +225,7 @@ class PinnedTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         url = request.url
-        host = (url.host or "").lower().rstrip(".")
+        host = _ascii_host(url)
         if url.scheme != "https" or (url.port not in (None, 443)) or not host or _is_ip_literal(host):
             raise AddressError("not_https")
         if self._allowed and host not in self._allowed:
