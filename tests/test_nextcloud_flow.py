@@ -616,6 +616,31 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(repeated.status_code, 400)
         self.assertEqual(FAKE.deleted, [granted])
 
+    def test_recent_refresh_retry_keeps_the_connection_usable(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+
+        first = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                  "refresh_token": tokens["refresh_token"],
+                                                  "client_id": client_id})
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        other_client = self.register()
+        refused = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": other_client})
+        self.assertEqual(refused.status_code, 400)
+        retried = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": client_id})
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(self.mcp(first.json()["access_token"], "tools/list").status_code, 200)
+        self.assertEqual(self.mcp(retried.json()["access_token"], "tools/list").status_code, 200)
+        self.assertEqual(FAKE.deleted, [])
+
     def test_refused_refresh_resource_leaves_existing_tokens_usable(self):
         client_id = self.register()
         verifier, path, _ = self.to_key_step(client_id)

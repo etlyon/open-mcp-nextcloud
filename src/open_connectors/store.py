@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS health (
 SCHEMA_VERSION = 1
 FLOW_SECONDS = 20 * 60
 CODE_SECONDS = 60
+REFRESH_RETRY_SECONDS = 60
 ACCESS_SECONDS = 60 * 60
 REFRESH_SECONDS = 30 * 24 * 60 * 60
 WRAP_INFO = b"open-mcp-connectors/wrap/v1"
@@ -422,27 +423,32 @@ class Store:
         return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key, family=row[6])
 
     def rotate_refresh(self, token: str, client_id: str, resource: str | None = None) -> Grant | None:
-        """Use a refresh token once. Reuse of a used one kills its whole family.
+        """Use a refresh token once. The same client may retry it for one minute.
 
-        A different resource refuses this request only. The refresh value stays unused and its
-        access tokens stay, so a later refresh with the resource that was granted still works.
+        A different client is refused and changes nothing, so it cannot end the sign-in.
+        A different resource refuses this request only, before the refresh value is marked
+        used. A repeat by the same client after that minute kills the family. Access tokens
+        are left to expire on their own.
         """
         mismatched = False
+        reused = False
         with self._tx() as db:
             row = db.execute("SELECT conn_id, client_id, resource, scope, family, expires, used, wrapped FROM tokens "
                              "WHERE token_hash=? AND kind='refresh'", (digest(token),)).fetchone()
             if not row:
                 return None
-            reused = row[6] is not None
-            if reused:
+            if row[1] != client_id:
+                return None
+            used = row[6]
+            if used is not None and used < time.time() - REFRESH_RETRY_SECONDS:
                 db.execute("DELETE FROM tokens WHERE family=?", (row[4],))
-            elif row[1] != client_id or row[5] < time.time():
+                reused = True
+            elif row[5] < time.time():
                 return None
             elif resource and resource != row[2]:
                 mismatched = True
-            else:
+            elif used is None:
                 db.execute("UPDATE tokens SET used=? WHERE token_hash=?", (time.time(), digest(token)))
-                db.execute("DELETE FROM tokens WHERE family=? AND kind='access'", (row[4],))
         if mismatched:
             return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=b"",
                          family=row[4], mismatched=True)
