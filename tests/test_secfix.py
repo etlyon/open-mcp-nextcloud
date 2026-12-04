@@ -17,11 +17,12 @@ import httpx
 from fastmcp.exceptions import ToolError
 from starlette.requests import Request
 
-from open_connectors import net, policy
+from open_connectors import identity, net, policy
 from open_connectors.config import DEFAULT_ASSISTANTS, Settings
 from open_connectors.oauth.clients import ClientError, ClientInfo, cimd_client_redirects, known_assistant
-from open_connectors.oauth.server import AuthServer, narrow_scope
+from open_connectors.oauth.server import CURRENT, AuthServer, narrow_scope
 from open_connectors.pages.flow import error_text
+from open_connectors.store import Connection
 from open_connectors.throttle import Throttle
 
 
@@ -161,6 +162,45 @@ class SharedSecurity(unittest.IsolatedAsyncioTestCase):
                 os.environ.pop("OPEN_CONNECTORS_ACCOUNTS_DIR", None)
             else:
                 os.environ["OPEN_CONNECTORS_ACCOUNTS_DIR"] = saved
+
+    def test_a_policy_follows_the_nextcloud_server_and_user(self):
+        """A file the operator can name stays in force after a new sign-in, and a missing folder refuses."""
+        saved = os.environ.get("OPEN_CONNECTORS_ACCOUNTS_DIR")
+        token = CURRENT.set(self._policy_connection("first-sign-in"))
+        middleware = policy.AccountToolPolicy(app="nextcloud", connect_tool="nextcloud_connect")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                os.environ["OPEN_CONNECTORS_ACCOUNTS_DIR"] = tmp
+                folder = Path(tmp) / "cloud.example" / "alice"
+                folder.mkdir(parents=True)
+                (folder / "policy.yaml").write_text("deny:\n  - nextcloud_delete\n", encoding="utf-8")
+                _, first = middleware._state(identity.current_account())
+                self.assertEqual(first.deny, frozenset({"nextcloud_delete"}))
+                CURRENT.set(self._policy_connection("second-sign-in"))
+                _, again = middleware._state(identity.current_account())
+                self.assertEqual(again.deny, frozenset({"nextcloud_delete"}))
+                CURRENT.set(self._policy_connection("other-user", user="bob"))
+                _, other_user = middleware._state(identity.current_account())
+                self.assertEqual(other_user.deny, frozenset())
+                CURRENT.set(self._policy_connection("other-server", server="https://other.example"))
+                _, other_server = middleware._state(identity.current_account())
+                self.assertEqual(other_server.deny, frozenset())
+                os.environ["OPEN_CONNECTORS_ACCOUNTS_DIR"] = str(Path(tmp) / "missing")
+                with self.assertRaises(policy.PolicyError):
+                    middleware._state(identity.current_account())
+        finally:
+            CURRENT.reset(token)
+            if saved is None:
+                os.environ.pop("OPEN_CONNECTORS_ACCOUNTS_DIR", None)
+            else:
+                os.environ["OPEN_CONNECTORS_ACCOUNTS_DIR"] = saved
+
+    @staticmethod
+    def _policy_connection(conn_id: str, *, user: str = "alice", server: str = "https://cloud.example") -> Connection:
+        return Connection(
+            conn_id=conn_id, app="nextcloud", server=server, remote_user=user, client_id="client",
+            resource="https://connector.example/mcp", display={}, secret={}, scope="read write send",
+        )
 
     def test_pinned_transport_ignores_ssl_cert_file(self):
         saved = os.environ.get("SSL_CERT_FILE")

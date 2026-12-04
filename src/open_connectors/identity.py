@@ -18,5 +18,14 @@ def current_connection() -> Connection:
 
 
 def current_account() -> str:
-    """The key under which per-call state (write log, confirmations) is kept: the connection id."""
+    """The key under which per-call state (write log, confirmations) is kept: the connection id.
+
+    The policy file is not kept under this id. ``policy_subject`` names it.
+    """
     return current_connection().conn_id
+
+
+def policy_subject() -> tuple[str, str]:
+    """The Nextcloud server and user id that name this person's policy file."""
+    connection = current_connection()
+    return connection.server, connection.remote_user
