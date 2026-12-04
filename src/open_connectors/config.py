@@ -12,11 +12,14 @@ the connector has no master key at all (see ``store.py``).
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import idna
 
 APPS = ("nextcloud",)
 
@@ -74,13 +77,33 @@ DEFAULT_ASSISTANTS = (
 )
 
 
+def _canonical_public_host(host: str) -> str:
+    """Lower-case ASCII host. An address is kept as an address, not encoded as a name."""
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        pass
+    try:
+        return idna.encode(host, uts46=True).decode("ascii").lower()
+    except idna.IDNAError:
+        raise ValueError("public_url must be a plain https URL") from None
+
+
 def _check_public_url(value: str) -> str:
     parts = urlsplit(value)
     if parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment or parts.username:
         raise ValueError("public_url must be a plain https URL")
     if parts.path not in ("", "/"):
         raise ValueError("public_url must have no path")
-    return f"https://{parts.netloc}"
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("public_url must be a plain https URL") from None
+    host = _canonical_public_host(parts.hostname)
+    authority = f"[{host}]" if ":" in host else host
+    if port not in (None, 443):
+        authority = f"{authority}:{port}"
+    return f"https://{authority}"
 
 
 def _server_host(value: str) -> str:
