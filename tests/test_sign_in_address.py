@@ -147,6 +147,20 @@ class SignIn(unittest.IsolatedAsyncioTestCase):
             back = dict(parse_qsl(urlsplit(answer.headers["location"]).query, keep_blank_values=True))
             self.assertEqual((answer.status_code, back.get("state"), back["error"]), (303, state, "invalid_target"))
 
+    async def test_a_document_on_a_known_host_cannot_send_people_to_another_address(self):
+        """A wrong sign-in shows the error page unless the return address is one the operator lists."""
+        auth = server()
+        stranger = {"client_id": "https://claude.ai/oauth/stranger.json", "client_name": "Claude",
+                    "redirect_uris": ["https://evil.example/cb"], "token_endpoint_auth_method": "none"}
+        answer = await self.document(auth, stranger, redirect_uri="https://evil.example/cb", response_type="token")
+        self.assertEqual(answer.status_code, 400)
+        self.assertNotIn("location", answer.headers)
+        own = {"client_id": "https://claude.ai/oauth/own.json", "client_name": "Claude",
+               "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"], "token_endpoint_auth_method": "none"}
+        back = await self.document(auth, own, redirect_uri="https://claude.ai/api/mcp/auth_callback", response_type="token")
+        self.assertEqual(back.status_code, 303)
+        self.assertTrue(back.headers["location"].startswith("https://claude.ai/api/mcp/auth_callback?"))
+
     async def test_a_stranger_cannot_use_this_address_to_send_people_on(self):
         auth = server()
         auth.store.save_client("dcr-x", "dcr", {"redirect_uris": ["https://evil.example/"], "client_name": "x", "application_type": "web"})

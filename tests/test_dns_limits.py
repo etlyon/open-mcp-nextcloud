@@ -4,6 +4,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 from open_connectors import net
 
 
@@ -88,6 +90,56 @@ class ResolverLimits(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(net.AddressError) as caught:
                 await net.resolve_public("mixed.example")
         self.assertEqual(caught.exception.code, "not_public")
+
+    async def test_a_private_ipv6_answer_is_not_public(self):
+        """A site-local or reserved IPv6 answer is not a public address."""
+        public = "2001:4860:4860::8888"
+        with patch.object(socket, "getaddrinfo", return_value=_answers(public, "8.8.8.8")):
+            self.assertEqual(await net.resolve_public("public.example"), [public, "8.8.8.8"])
+        for hidden in ("fec0::1", "5f00::1", "4000::1"):
+            with patch.object(socket, "getaddrinfo", return_value=_answers(hidden)):
+                with self.assertRaises(net.AddressError) as caught:
+                    await net.resolve_public("hidden.example")
+            self.assertEqual(caught.exception.code, "not_public", hidden)
+        with patch.object(socket, "getaddrinfo", return_value=_answers("8.8.8.8", "fec0::1")):
+            with self.assertRaises(net.AddressError) as caught:
+                await net.resolve_public("mixed.example")
+        self.assertEqual(caught.exception.code, "not_public")
+
+    async def test_an_international_name_stays_the_ascii_name(self):
+        """A name that begins with xn-- is looked up, sent and denied in that ASCII form."""
+        ascii_name = "xn--strae-oqa.example"
+        child = "xn--bcher-kva.xn--strae-oqa.example"
+        looked_up: list[str] = []
+
+        def lookup(host, *_args, **_kwargs):
+            looked_up.append(host)
+            return _answers("8.8.8.8")
+
+        seen: dict[str, str] = {}
+
+        async def capture(_transport, request):
+            seen["host"] = request.headers["host"]
+            seen["sni"] = request.extensions.get("sni_hostname", "")
+            return httpx.Response(200, content=b"ok")
+
+        request = httpx.Request("GET", f"https://{ascii_name}/status.php")
+        with (
+            patch.object(socket, "getaddrinfo", side_effect=lookup),
+            patch.object(httpx.AsyncHTTPTransport, "handle_async_request", capture),
+        ):
+            transport = net.PinnedTransport()
+            response = await transport.handle_async_request(request)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(looked_up, [ascii_name])
+            self.assertEqual(seen["host"], ascii_name)
+            self.assertEqual(seen["sni"], ascii_name)
+
+            denied = net.PinnedTransport(denied_hosts=frozenset({ascii_name}))
+            for target in (request, httpx.Request("GET", f"https://{child}/status.php")):
+                with self.assertRaises(net.AddressError) as caught:
+                    await denied.handle_async_request(target)
+                self.assertEqual(caught.exception.code, "not_public")
 
 
 if __name__ == "__main__":

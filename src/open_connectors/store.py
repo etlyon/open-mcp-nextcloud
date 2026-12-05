@@ -39,6 +39,8 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from open_connectors import journal
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
     client_id TEXT PRIMARY KEY,
@@ -64,7 +66,8 @@ CREATE TABLE IF NOT EXISTS connections (
     display TEXT NOT NULL,
     sealed BLOB NOT NULL,
     created REAL NOT NULL,
-    last_used REAL NOT NULL
+    last_used REAL NOT NULL,
+    return_uri TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS codes (
     code_hash TEXT PRIMARY KEY,
@@ -93,8 +96,10 @@ CREATE INDEX IF NOT EXISTS tokens_conn ON tokens(conn_id);
 CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family);
 """
 
+SCHEMA_VERSION = 1
 FLOW_SECONDS = 20 * 60
 CODE_SECONDS = 60
+REFRESH_RETRY_SECONDS = 60
 ACCESS_SECONDS = 60 * 60
 REFRESH_SECONDS = 30 * 24 * 60 * 60
 WRAP_INFO = b"open-mcp-connectors/wrap/v1"
@@ -165,6 +170,7 @@ class Connection:
     display: dict[str, Any]
     secret: dict[str, Any]
     scope: str = ""
+    return_uri: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,36 +185,77 @@ class Grant:
     family: str = ""
     redirect_uri: str = ""
     code_challenge: str = ""
+    expired: bool = False
+    reused: bool = False
+    mismatched: bool = False
 
 
 class Store:
     def __init__(self, path: str | os.PathLike[str]):
         self._path = str(path)
         self._lock = threading.RLock()
+        self._tx_depth = 0
+        self._used_keys: dict[str, tuple[bytes, float]] = {}
         if not Path(self._path).exists():
             fd = os.open(self._path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
             os.close(fd)
         self._db = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
+        version = self._db.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, SCHEMA_VERSION):
+            self._db.close()
+            raise StoreError("connection storage has an unsupported schema")
         self._db.executescript(SCHEMA)
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(connections)")}
+        if "return_uri" not in columns:
+            self._db.execute("ALTER TABLE connections ADD COLUMN return_uri TEXT NOT NULL DEFAULT ''")
+        if version == 0:
+            self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _tx(self):
+        """One write transaction. A nested call joins the transaction already open."""
         store = self
 
         class _Tx:
             def __enter__(self):
-                store._lock.acquire()
-                store._db.execute("BEGIN IMMEDIATE")
+                if store._tx_depth == 0:
+                    store._lock.acquire()
+                    try:
+                        store._db.execute("BEGIN IMMEDIATE")
+                    except BaseException:
+                        store._lock.release()
+                        raise
+                store._tx_depth += 1
                 return store._db
 
             def __exit__(self, exc_type, exc, tb):
-                try:
-                    store._db.execute("ROLLBACK" if exc_type else "COMMIT")
-                finally:
-                    store._lock.release()
+                store._tx_depth -= 1
+                if store._tx_depth == 0:
+                    try:
+                        store._db.execute("ROLLBACK" if exc_type else "COMMIT")
+                    finally:
+                        store._lock.release()
                 return False
 
         return _Tx()
+
+    def _keep_used_key(self, token_hash: str, data_key: bytes) -> None:
+        """The live process can still open a refresh it just used. A database copy cannot."""
+        now = time.time()
+        with self._lock:
+            self._used_keys = {key: item for key, item in self._used_keys.items() if now - item[1] < REFRESH_SECONDS}
+            self._used_keys[token_hash] = (data_key, now)
+
+    def _used_key(self, token_hash: str) -> bytes | None:
+        with self._lock:
+            item = self._used_keys.get(token_hash)
+        if item is None or time.time() - item[1] >= REFRESH_SECONDS:
+            return None
+        return item[0]
+
+    def _drop_used_key(self, token_hash: str) -> None:
+        with self._lock:
+            self._used_keys.pop(token_hash, None)
 
     # ------------------------------------------------------------------ clients
     def save_client(self, client_id: str, kind: str, metadata: dict[str, Any], secret_hash: str | None = None) -> None:
@@ -341,10 +388,10 @@ class Store:
         now = time.time()
         with self._tx() as db:
             db.execute(
-                "INSERT INTO connections(conn_id, app, server, remote_user, client_id, resource, display, sealed, created, last_used) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO connections(conn_id, app, server, remote_user, client_id, resource, display, sealed, created, last_used, return_uri) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (conn_id, app, server, remote_user, client_id, resource, json.dumps(display),
-                 _seal(data_key, binding, secret), now, now))
+                 _seal(data_key, binding, secret), now, now, redirect_uri))
             db.execute(
                 "INSERT INTO codes(code_hash, conn_id, client_id, redirect_uri, code_challenge, resource, scope, wrapped, expires) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -359,14 +406,30 @@ class Store:
                              "FROM codes WHERE code_hash=?", (digest(code),)).fetchone()
             if row:
                 db.execute("DELETE FROM codes WHERE code_hash=?", (digest(code),))
-        if not row or row[7] < time.time():
+        if not row:
             return None
         try:
             data_key = _unwrap(code, bytes(row[6]))
         except StoreError:
             return None
         return Grant(conn_id=row[0], client_id=row[1], resource=row[4], scope=row[5], data_key=data_key,
-                     redirect_uri=row[2], code_challenge=row[3])
+                     redirect_uri=row[2], code_challenge=row[3], expired=row[7] < time.time())
+
+    def code_redirect(self, code: str) -> str | None:
+        """The return address of a code, without using the code."""
+        if not code:
+            return None
+        row = self._db.execute("SELECT redirect_uri FROM codes WHERE code_hash=?", (digest(code),)).fetchone()
+        return row[0] if row else None
+
+    def refresh_return(self, token: str) -> str | None:
+        """The return address stored for a refresh token's connection, without using the token."""
+        if not token:
+            return None
+        row = self._db.execute(
+            "SELECT connections.return_uri FROM tokens JOIN connections ON connections.conn_id=tokens.conn_id "
+            "WHERE tokens.token_hash=? AND tokens.kind='refresh'", (digest(token),)).fetchone()
+        return row[0] if row and row[0] else None
 
     # ------------------------------------------------------------------ tokens
     def issue_tokens(self, grant: Grant) -> tuple[str, str, int]:
@@ -392,25 +455,58 @@ class Store:
             return None
         return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key, family=row[6])
 
-    def rotate_refresh(self, token: str, client_id: str) -> Grant | None:
-        """Use a refresh token once. Reuse of a used one kills its whole family."""
+    def rotate_refresh(self, token: str, client_id: str, resource: str | None = None) -> Grant | None:
+        """Use a refresh token once. The same client may retry it for one minute.
+
+        A different client is refused and changes nothing, so it cannot end the sign-in.
+        A different resource refuses this request only, before the refresh value is marked
+        used. A repeat by the same client after that minute kills the family. Access tokens
+        are left to expire on their own.
+        """
+        mismatched = False
+        reused = False
+        remembered: bytes | None = None
         with self._tx() as db:
             row = db.execute("SELECT conn_id, client_id, resource, scope, family, expires, used, wrapped FROM tokens "
                              "WHERE token_hash=? AND kind='refresh'", (digest(token),)).fetchone()
             if not row:
                 return None
-            if row[6] is not None:
+            if row[1] != client_id:
+                return None
+            used = row[6]
+            now = time.time()
+            if used is not None and used < now - REFRESH_RETRY_SECONDS:
                 db.execute("DELETE FROM tokens WHERE family=?", (row[4],))
+                reused = True
+            elif row[5] < now:
                 return None
-            if row[1] != client_id or row[5] < time.time():
-                return None
-            db.execute("UPDATE tokens SET used=? WHERE token_hash=?", (time.time(), digest(token)))
-            db.execute("DELETE FROM tokens WHERE family=? AND kind='access'", (row[4],))
-        try:
-            data_key = _unwrap(token, bytes(row[7]))
-        except StoreError:
-            return None
-        return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key, family=row[4])
+            elif resource and resource != row[2]:
+                mismatched = True
+            elif used is None:
+                try:
+                    remembered = _unwrap(token, bytes(row[7]))
+                except StoreError:
+                    return None
+                # The hash, family and used time are enough to detect reuse. The wrap would keep
+                # opening the app password from a copy of this database.
+                db.execute("UPDATE tokens SET used=?, wrapped=? WHERE token_hash=?", (now, b"", digest(token)))
+        if mismatched:
+            return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=b"",
+                         family=row[4], mismatched=True)
+        if remembered is not None:
+            self._keep_used_key(digest(token), remembered)
+            data_key = remembered
+        else:
+            data_key = self._used_key(digest(token))
+            if data_key is None:
+                try:
+                    data_key = _unwrap(token, bytes(row[7]))
+                except StoreError:
+                    return None
+        if reused:
+            self._drop_used_key(digest(token))
+        return Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key,
+                     family=row[4], reused=reused)
 
     def connection_for_token(self, token: str) -> Connection | None:
         """The connection a token still on record opens (for a disconnect hook), or None.
@@ -426,6 +522,11 @@ class Store:
             return None
         try:
             data_key = _unwrap(token, bytes(row[4]))
+        except StoreError:
+            data_key = self._used_key(digest(token))
+            if data_key is None:
+                return None
+        try:
             return self.get_connection(Grant(conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3],
                                              data_key=data_key, family=row[6]))
         except StoreError:
@@ -442,14 +543,15 @@ class Store:
     # ------------------------------------------------------------------ connections
     def get_connection(self, grant: Grant) -> Connection | None:
         row = self._db.execute(
-            "SELECT app, server, remote_user, client_id, resource, display, sealed FROM connections WHERE conn_id=?",
+            "SELECT app, server, remote_user, client_id, resource, display, sealed, return_uri FROM connections WHERE conn_id=?",
             (grant.conn_id,)).fetchone()
         if not row:
             return None
         app, server, user = row[0], row[1], row[2]
         secret = _open(grant.data_key, {"conn": grant.conn_id, "app": app, "server": server, "user": user}, bytes(row[6]))
         return Connection(conn_id=grant.conn_id, app=app, server=server, remote_user=user, client_id=row[3],
-                          resource=row[4], display=json.loads(row[5]), secret=secret, scope=grant.scope or "")
+                          resource=row[4], display=json.loads(row[5]), secret=secret, scope=grant.scope or "",
+                          return_uri=row[7] or "")
 
     def touch(self, conn_id: str) -> None:
         with self._tx() as db:
@@ -460,6 +562,7 @@ class Store:
             db.execute("DELETE FROM tokens WHERE conn_id=?", (conn_id,))
             db.execute("DELETE FROM codes WHERE conn_id=?", (conn_id,))
             db.execute("DELETE FROM connections WHERE conn_id=?", (conn_id,))
+        journal.forget_account(conn_id)
 
     def sweep(self) -> int:
         """Drop expired grants, unusable connections and old clients no live sign-in still names."""
@@ -467,7 +570,16 @@ class Store:
         with self._tx() as db:
             db.execute("DELETE FROM flows WHERE expires < ?", (now,))
             db.execute("DELETE FROM codes WHERE expires < ?", (now,))
-            db.execute("DELETE FROM tokens WHERE expires < ?", (now,))
+            # An access token's row stays for the life of its connection, so Disconnect still
+            # finds it after the sweep. check_access already refuses an expired one.
+            db.execute("DELETE FROM tokens WHERE expires < ? AND (kind!='access' "
+                       "OR conn_id NOT IN (SELECT conn_id FROM connections))", (now,))
+            gone = [
+                row[0] for row in db.execute(
+                    "SELECT conn_id FROM connections WHERE created < ? AND conn_id NOT IN (SELECT conn_id FROM tokens) "
+                    "AND conn_id NOT IN (SELECT conn_id FROM codes)", (now - 2 * CODE_SECONDS,)
+                )
+            ]
             connections = db.execute(
                 "DELETE FROM connections WHERE created < ? AND conn_id NOT IN (SELECT conn_id FROM tokens) "
                 "AND conn_id NOT IN (SELECT conn_id FROM codes)", (now - 2 * CODE_SECONDS,))
@@ -478,7 +590,10 @@ class Store:
                 "AND NOT EXISTS (SELECT 1 FROM flows WHERE json_valid(flows.data) "
                 "AND json_extract(flows.data, '$.client_id')=clients.client_id)",
                 (now - FLOW_SECONDS,))
-            return connections.rowcount + clients.rowcount
+        for conn_id in gone:
+            journal.forget_account(conn_id)
+        journal.sweep_finished(now)
+        return connections.rowcount + clients.rowcount
 
     def close(self) -> None:
         self._db.close()

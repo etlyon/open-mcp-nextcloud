@@ -2,9 +2,11 @@
 
 Visibility first: until an account has a stored credential for
 this app it sees only the app's connect tool; once it has one, the connect tool
-is gone. Then ``ACCOUNTS_DIR/<account>/policy.yaml`` decides each remaining
-tool. The file holds up to three lists of tool names, ``deny``, ``ask`` and
-``allow``, and the decision is, in this order:
+is gone. Then ``OPEN_CONNECTORS_ACCOUNTS_DIR/<host>/<user>/policy.yaml`` decides
+each remaining tool. ``host`` is the Nextcloud host in lower case, without
+``https://``. ``user`` is the Nextcloud user id, not the display name. The same
+file still applies after a new sign-in. The file holds up to three lists of
+tool names, ``deny``, ``ask`` and ``allow``, and the decision is, in this order:
 
 1. named in ``deny``        -> denied: hidden from ``tools/list``, refused on call;
 2. named in ``ask``         -> ask;
@@ -34,8 +36,10 @@ outcome; never an argument, an account or a token.
 The connection's OAuth scope is applied here too. ``read`` covers read-only tools,
 ``write`` covers ordinary writes (and reads), ``send`` covers destructive and
 mandatory-ask tools (and writes and reads). ``offline_access`` refreshes the
-sign-in and grants no tool. A missing policy file is the annotation defaults;
-a policy file that cannot be read refuses every tool.
+sign-in and grants no tool. A missing policy file is the annotation defaults.
+When ``OPEN_CONNECTORS_ACCOUNTS_DIR`` is unset, those defaults stay. When it is
+set and that folder is not there, every tool is refused. A policy file that
+cannot be read refuses every tool.
 """
 
 from __future__ import annotations
@@ -50,6 +54,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import mcp_types
 import yaml
@@ -199,21 +204,41 @@ def load_policy(path: Path) -> Policy:
     return Policy(**lists)
 
 
-def policy_for_account(account: str) -> Policy:
-    """``OPEN_CONNECTORS_ACCOUNTS_DIR/<account>/policy.yaml``, or the defaults when the root is unset.
-
-    A missing file is the defaults. An unreadable or invalid file refuses every tool.
-    """
+def _accounts_root() -> Path | None:
+    """The operator's folder, or None when it is unset. A set folder that is not there refuses."""
     raw = os.environ.get("OPEN_CONNECTORS_ACCOUNTS_DIR", "").strip()
     if not raw:
-        return Policy()
-    if not account or account in {".", ".."} or any(ch in account for ch in "/\\\x00") or len(account) > 200:
-        raise PolicyError("this account has no usable policy name; every tool is refused.")
+        return None
     root = Path(raw).resolve()
-    folder = (root / account).resolve()
-    if folder.parent != root:
+    if not root.is_dir():
+        raise PolicyError("The accounts folder is set but not there; every tool is refused.")
+    return root
+
+
+def _policy_folder(root: Path, *parts: str) -> Path:
+    """One folder inside the accounts folder. A name that can leave that folder is refused."""
+    for part in parts:
+        if not part or part in {".", ".."} or any(ch in part for ch in "/\\\x00") or len(part) > 200:
+            raise PolicyError("this account has no usable policy name; every tool is refused.")
+    folder = root.joinpath(*parts).resolve()
+    if root not in folder.parents:
         raise PolicyError("this account has no usable policy name; every tool is refused.")
-    return load_policy(folder / "policy.yaml")
+    return folder
+
+
+def policy_for_account(*parts: str) -> Policy:
+    """``OPEN_CONNECTORS_ACCOUNTS_DIR/<part>/.../policy.yaml``, or the defaults when the root is unset.
+
+    The Nextcloud file is two parts: the host in lower case, then the user id.
+    A missing file is the defaults. An unreadable or invalid file refuses every tool.
+    A set folder that is not there refuses every tool.
+    """
+    root = _accounts_root()
+    if root is None:
+        return Policy()
+    if not parts:
+        raise PolicyError("this account has no usable policy name; every tool is refused.")
+    return load_policy(_policy_folder(root, *parts) / "policy.yaml")
 
 
 def tool_scope(name: str, annotations: Any, mandatory_ask: frozenset[str]) -> str:
@@ -268,8 +293,13 @@ class AccountToolPolicy(Middleware):
 
     def _state(self, account: str) -> tuple[bool, Policy]:
         # A call reaches the tools only through the gate, with a live connection:
-        # always connected. The account file, when the operator set one, narrows that.
-        return True, policy_for_account(account)
+        # always connected. The policy file is named by the Nextcloud host and user.
+        connection = identity.current_connection()
+        if account != connection.conn_id:
+            raise PolicyError("this account has no usable policy name; every tool is refused.")
+        server, user = identity.policy_subject()
+        host = (urlsplit(server).hostname or "").lower()
+        return True, policy_for_account(host, user)
 
     def _decision(self, policy: Policy, tool: str, annotations: Any) -> str:
         """Apply an adapter's non-bypassable approval boundary after deny.

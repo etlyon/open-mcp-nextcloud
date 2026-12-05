@@ -4,10 +4,13 @@ identity, app password deletion, listed servers."""
 from __future__ import annotations
 
 import os
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 from starlette.testclient import TestClient
 
 from open_connectors import net
@@ -68,6 +71,54 @@ class Probe(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(probe.NextcloudCheckError) as ctx:
             await probe.identify(f"https://{HOST}", password, login_name, transport=self.t)
         self.assertEqual(ctx.exception.code, "password_refused")
+
+    async def test_temporary_login_poll_answers_stay_temporary(self):
+        for status in (429, 500, 502, 503, 599):
+            async def answer(request, status=status):
+                return httpx.Response(status, request=request)
+
+            with self.subTest(status=status), self.assertRaises(probe.NextcloudCheckError) as ctx:
+                await probe.poll_login(
+                    f"https://{HOST}", POLL_TOKEN, transport=httpx.MockTransport(answer)
+                )
+            self.assertEqual(ctx.exception.code, "login_wait")
+
+        async def timeout(request):
+            raise httpx.ReadTimeout("wait", request=request)
+
+        with self.assertRaises(probe.NextcloudCheckError) as ctx:
+            await probe.poll_login(f"https://{HOST}", POLL_TOKEN, transport=httpx.MockTransport(timeout))
+        self.assertEqual(ctx.exception.code, "timeout")
+
+    async def test_unreadable_nextcloud_answers_are_checked_failures(self):
+        for failure in (
+            httpx.DecodingError("bad encoding"),
+            ssl.SSLError("bad record"),
+            RecursionError("too deep"),
+        ):
+            async def unreadable(request, failure=failure):
+                raise failure
+
+            with self.subTest(error=type(failure).__name__), self.assertRaises(probe.NextcloudCheckError):
+                await probe.poll_login(
+                    f"https://{HOST}", POLL_TOKEN, transport=httpx.MockTransport(unreadable)
+                )
+
+        for version in ("².0.0", "9" * 5000):
+            async def unusual_version(request, version=version):
+                return httpx.Response(200, request=request, json={
+                    "installed": True, "maintenance": False, "needsDbUpgrade": False,
+                    "version": version, "versionstring": version,
+                })
+
+            with self.subTest(version_length=len(version)), self.assertRaises(probe.NextcloudCheckError) as ctx:
+                await probe.check_address(HOST, transport=httpx.MockTransport(unusual_version))
+            self.assertEqual(ctx.exception.code, "not_nextcloud")
+
+        with patch.object(probe.json, "loads", side_effect=RecursionError("too deep")):
+            with self.assertRaises(probe.NextcloudCheckError) as ctx:
+                await probe.check_address(HOST, transport=self.t)
+        self.assertEqual(ctx.exception.code, "not_nextcloud")
 
     async def test_hostile_login_answers(self):
         for mode in ("hostile_poll", "bad_token"):

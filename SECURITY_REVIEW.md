@@ -1,6 +1,6 @@
 # Security review
 
-This page is about version **0.2.0**, the version published here (tag `v0.2.0`). It is evidence, not a certification of every installation.
+This page is about version **0.2.2**, the version published here (tag `v0.2.2`). It is evidence, not a certification of every installation.
 
 ## Result
 

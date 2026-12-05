@@ -16,6 +16,7 @@ a native app's loopback address (``http://localhost`` / ``127.0.0.1`` /
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -47,6 +48,13 @@ class ClientError(Exception):
         super().__init__(description)
         self.code = code
         self.description = description
+
+
+class TransientFetch(ClientError):
+    """The assistant's site did not answer: a network failure, 429 or 5xx. A stored copy may still be used."""
+
+
+_REFRESHES: set[asyncio.Task[None]] = set()
 
 
 @dataclass(frozen=True)
@@ -186,6 +194,32 @@ def known_assistant(settings: Settings, client: ClientInfo, redirect_uri: str) -
     return None
 
 
+def client_is_listed(settings: Settings, client: ClientInfo) -> bool:
+    """Whether this client is still an assistant the operator lists.
+
+    A metadata document matches its host. A registration matches when one of its return addresses is listed.
+    The loopback consent exception is only for a new sign-in; a connection already made stays listed by its host.
+    """
+    if client.kind == "cimd":
+        parts = _plain(client.client_id)
+        host = (parts.hostname or "").lower() if parts is not None else ""
+        return bool(host and any(host == listed for assistant in settings.assistants for listed in assistant.cimd_hosts))
+    listed = {uri for assistant in settings.assistants for uri in assistant.redirect_uris}
+    return any(uri in listed for uri in client.redirect_uris)
+
+
+def connection_is_listed(settings: Settings, client: ClientInfo, return_uri: str) -> bool:
+    """Whether this existing connection is still an assistant the operator lists.
+
+    A registration is kept or stopped by the return address its sign-in used.
+    A connection stored before that address was kept falls back to the client.
+    A metadata document stays listed by its host.
+    """
+    if client.kind == "cimd" or not return_uri:
+        return client_is_listed(settings, client)
+    return known_assistant(settings, client, return_uri) is not None
+
+
 def _auth_methods(doc: dict[str, Any]) -> list[str]:
     methods: list[str] = []
     single = doc.get("token_endpoint_auth_method")
@@ -214,10 +248,18 @@ async def _fetch_cimd(client_id: str, settings: Settings) -> dict[str, Any]:
         async with net.client_for(timeout=net.PROBE_TIMEOUT, denied_hosts=settings.denied_hosts,
                                   headers={"Accept": "application/json"}) as client:
             async with client.stream("GET", client_id) as response:
-                body = await net.read_capped(response, CIMD_MAX_BYTES)
+                if response.status_code == 429 or response.status_code >= 500:
+                    raise TransientFetch("invalid_client", "the client metadata document could not be fetched")
                 if response.status_code != 200:
                     raise ClientError("invalid_client", "the client metadata document could not be fetched")
-    except (net.AddressError, httpx.TransportError, httpx.InvalidURL, httpx.DecodingError,
+                body = await net.read_capped(response, CIMD_MAX_BYTES)
+    except TransientFetch:
+        raise
+    except ClientError:
+        raise
+    except httpx.TransportError:
+        raise TransientFetch("invalid_client", "the client metadata document could not be fetched") from None
+    except (net.AddressError, httpx.InvalidURL, httpx.DecodingError,
             UnicodeError, ValueError, TypeError, RecursionError):
         raise ClientError("invalid_client", "the client metadata document could not be fetched") from None
     try:
@@ -229,21 +271,44 @@ async def _fetch_cimd(client_id: str, settings: Settings) -> dict[str, Any]:
     return doc
 
 
+async def _refresh_stored(client_id: str, store: Store, settings: Settings) -> None:
+    """Try the same fetch again after the answer. A failure leaves the stored copy as it is."""
+    try:
+        doc = await _fetch_cimd(client_id, settings)
+        store.save_client(client_id, "cimd", {**doc, "_fetched": time.time()})
+    except (ClientError, StoreError):
+        return
+
+
+def _refresh_later(client_id: str, store: Store, settings: Settings) -> None:
+    task = asyncio.get_running_loop().create_task(_refresh_stored(client_id, store, settings))
+    _REFRESHES.add(task)
+    task.add_done_callback(_REFRESHES.discard)
+
+
 async def load_client(client_id: str, store: Store, settings: Settings, *, fetch_missing: bool = True) -> ClientInfo:
     if not client_id or len(client_id) > 2048:
         raise ClientError("invalid_client", "unknown client")
     if is_cimd_client_id(client_id):
         cached = store.get_client(client_id)
+        stored = cached[1] if cached and cached[0] == "cimd" else None
+        fresh = stored is not None and time.time() - float(stored.get("_fetched", 0)) < CIMD_TTL
         doc: dict[str, Any] | None = None
-        if cached and cached[0] == "cimd" and (not fetch_missing or time.time() - float(cached[1].get("_fetched", 0)) < CIMD_TTL):
-            doc = cached[1]
         fetched = False
-        if doc is None:
-            if not fetch_missing:
-                raise ClientError("invalid_client", "unknown client")
-            doc = await _fetch_cimd(client_id, settings)
-            doc = {**doc, "_fetched": time.time()}
-            fetched = True
+        if stored is not None and (not fetch_missing or fresh):
+            doc = stored
+        elif not fetch_missing:
+            raise ClientError("invalid_client", "unknown client")
+        else:
+            try:
+                doc = await _fetch_cimd(client_id, settings)
+                doc = {**doc, "_fetched": time.time()}
+                fetched = True
+            except TransientFetch:
+                if stored is None:
+                    raise
+                doc = stored
+                _refresh_later(client_id, store, settings)
         methods = _auth_methods(doc)
         if "none" not in methods:
             raise ClientError("invalid_client", "this connector accepts metadata-document clients as public clients only")

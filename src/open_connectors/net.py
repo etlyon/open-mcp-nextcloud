@@ -6,8 +6,9 @@ Every request the connector makes to an address a person typed goes through
 * accepts only ``https`` on port 443, a public host name (no IP literal, no
   user name or password in the address, no query, no fragment);
 * resolves the name once per request, refuses the request if ANY resolved
-  address is not public unicast (private, loopback, link-local, carrier-grade
-  NAT, multicast, reserved, cloud metadata, IPv6 forms embedding those);
+  address is not public unicast (private, loopback, link-local, site-local,
+  carrier-grade NAT, multicast, reserved, cloud metadata, IPv6 forms embedding
+  those). An IPv6 answer must also sit in 2000::/3 and outside 5f00::/16;
 * connects to the checked IP itself, with the ``Host`` header and the TLS name
   (SNI and certificate check) set to the typed host, so a DNS answer cannot
   change between the check and the connection;
@@ -30,6 +31,9 @@ from weakref import WeakKeyDictionary
 import httpx
 import idna
 from fastmcp.server.auth.ssrf import is_ip_allowed
+
+_IPV6_GLOBAL = ipaddress.IPv6Network("2000::/3")
+_IPV6_SEGMENT_ROUTING = ipaddress.IPv6Network("5f00::/16")
 
 DEFAULT_TIMEOUT = 10.0
 PROBE_TIMEOUT = 5.0
@@ -124,6 +128,37 @@ def normalize_address(raw: str, strip_suffixes: tuple[str, ...] = (), root_only:
     return Origin(host=ascii_host, base_path=path)
 
 
+def _public_address(ip_str: str) -> bool:
+    """True when the address is public unicast.
+
+    The shared check misses site-local ``fec0::/10`` and reserved IPv6 outside
+    ``2000::/3``, including ``5f00::/16``. Those stay refused here.
+    """
+    if not is_ip_allowed(ip_str):
+        return False
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return True
+    return ip in _IPV6_GLOBAL and not ip.is_site_local and not ip.is_reserved and ip not in _IPV6_SEGMENT_ROUTING
+
+
+def _ascii_host(url: httpx.URL) -> str:
+    """ASCII form of the host, shared by the lookup, TLS and the allow and deny lists.
+
+    ``url.host`` turns a name that begins with ``xn--`` back into letters. The
+    raw host is the form that was in the address.
+    """
+    raw = url.raw_host or b""
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return ""
+    return text.lower().rstrip(".")
+
+
 def _is_ip_literal(host: str) -> bool:
     candidate = host.strip("[]")
     try:
@@ -166,7 +201,7 @@ async def resolve_public(host: str) -> list[str]:
     ips = list(dict.fromkeys(info[4][0] for info in infos))
     if not ips:
         raise AddressError("not_found")
-    if not all(is_ip_allowed(ip) for ip in ips):
+    if not all(_public_address(ip) for ip in ips):
         raise AddressError("not_public")
     return ips[:MAX_ADDRESS_ATTEMPTS]
 
@@ -190,7 +225,7 @@ class PinnedTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         url = request.url
-        host = (url.host or "").lower().rstrip(".")
+        host = _ascii_host(url)
         if url.scheme != "https" or (url.port not in (None, 443)) or not host or _is_ip_literal(host):
             raise AddressError("not_https")
         if self._allowed and host not in self._allowed:

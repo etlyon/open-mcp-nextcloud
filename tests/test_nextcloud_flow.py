@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import replace
 import hashlib
 import html as htmllib
 import json
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 import time
@@ -24,6 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from starlette.testclient import TestClient
 
+from open_connectors.store import Grant, StoreError, _unwrap, digest
 from tests.fake_nextcloud import FLOW_TOKEN, HOST, LOGIN_NAME, OTHER_HOST, POLL_TOKEN, FakeNextcloud
 
 PUBLIC = "https://nextcloud.connector.test"
@@ -100,8 +103,8 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(r.status_code, 302, r.text)
         return verifier, r.headers["location"]
 
-    def to_key_step(self, client_id, address=f"https://{HOST}/apps/files/files?dir=/&fileid=2"):
-        verifier, path = self.start(client_id)
+    def to_key_step(self, client_id, address=f"https://{HOST}/apps/files/files?dir=/&fileid=2", redirect=CLAUDE_CB):
+        verifier, path = self.start(client_id, redirect=redirect)
         page = self.client.get(path)
         self.assertIn('placeholder="cloud.example.com"', page.text)
         self.assertIn("Nextcloud web address", page.text)
@@ -109,11 +112,11 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(r.status_code, 303, r.text)
         return verifier, path, csrf_of(page.text)
 
-    def tokens(self, client_id, page, verifier):
+    def tokens(self, client_id, page, verifier, redirect=CLAUDE_CB):
         q = parse_qs(urlsplit(back_link(page)).query)
         self.assertEqual(q["iss"], [PUBLIC])
         r = self.client.post("/token", data={"grant_type": "authorization_code", "code": q["code"][0],
-                                             "redirect_uri": CLAUDE_CB, "code_verifier": verifier, "client_id": client_id})
+                                             "redirect_uri": redirect, "code_verifier": verifier, "client_id": client_id})
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()
 
@@ -219,6 +222,70 @@ class NextcloudFlow(unittest.TestCase):
                     self.assertEqual(first.result(timeout=2).status_code, 200)
         finally:
             release.set()
+            self.application.auth.app.poll_login = original
+
+    def test_two_first_loads_show_the_same_grant_page(self):
+        client_id = self.register()
+        _, path, _ = self.to_key_step(client_id)
+        original = self.application.auth.app.start_login
+        started = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        calls = 0
+
+        async def two_starts(*args, **kwargs):
+            nonlocal calls
+            with lock:
+                calls += 1
+                number = calls
+                if calls == 2:
+                    started.set()
+            await asyncio.to_thread(release.wait)
+            return type("Started", (), {
+                "flow_token": ("A" if number == 1 else "B") * 64,
+                "poll_token": ("P" if number == 1 else "Q") * 64,
+            })()
+
+        self.application.auth.app.start_login = two_starts
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(self.client.get, path)
+                second = pool.submit(self.client.get, path)
+                self.assertTrue(started.wait(2), "both first loads did not start a login")
+                release.set()
+                pages = (first.result(timeout=2), second.result(timeout=2))
+        finally:
+            release.set()
+            self.application.auth.app.start_login = original
+
+        tokens = [re.search(r"/login/v2/flow/([A-Za-z0-9]+)", page.text).group(1) for page in pages]
+        stored = self.application.store.get_flow(path.rsplit("/", 1)[-1])["login"]["flow_token"]
+        self.assertEqual(calls, 2)
+        self.assertEqual(tokens, [stored, stored])
+
+    def test_a_temporary_poll_failure_keeps_the_same_login_open(self):
+        original = self.application.auth.app.poll_login
+        try:
+            for code in ("timeout", "login_wait"):
+                with self.subTest(code=code):
+                    client_id = self.register()
+                    _, path, _ = self.to_key_step(client_id)
+                    self.client.get(path)  # starts one Nextcloud login flow
+                    flow_id = path.rsplit("/", 1)[-1]
+                    before = self.application.store.get_flow(flow_id)["login"]
+
+                    async def temporary(*args, code=code, **kwargs):
+                        raise self.application.auth.app.CheckError(code)
+
+                    self.application.auth.app.poll_login = temporary
+                    waiting = self.client.get(path)
+                    after = self.application.store.get_flow(flow_id)["login"]
+
+                    self.assertEqual(waiting.status_code, 200, waiting.text)
+                    self.assertIn("Click Log in, then Grant access", waiting.text)
+                    self.assertEqual(after["flow_token"], before["flow_token"])
+                    self.assertEqual(after["poll"], before["poll"])
+        finally:
             self.application.auth.app.poll_login = original
 
     def test_revoke_goes_ahead_when_nextcloud_fails(self):
@@ -367,6 +434,109 @@ class NextcloudFlow(unittest.TestCase):
                 if action == "change":
                     self.assertIn("Nextcloud web address", self.client.get(path).text)
 
+    def test_leaving_during_the_identity_check_does_not_finish_the_sign_in(self):
+        for action in ("cancel", "change"):
+            with self.subTest(action=action):
+                FAKE.reset()
+                client_id = self.register()
+                _, path, csrf = self.to_key_step(client_id)
+                self.client.get(path)
+                FAKE.granted = True
+                granted = FAKE.granted_password
+                started = threading.Event()
+                release = threading.Event()
+                original = self.application.auth.app.identify
+
+                async def slow_identity(*args, **kwargs):
+                    started.set()
+                    await asyncio.to_thread(release.wait)
+                    return await original(*args, **kwargs)
+
+                before = self.application.store._db.execute("SELECT COUNT(*) FROM connections").fetchone()[0]
+                self.application.auth.app.identify = slow_identity
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        refresh = pool.submit(self.client.get, path)
+                        self.assertTrue(started.wait(2), "the identity check did not start")
+                        leaving = self.client.post(path + "/" + action, data={"csrf": csrf})
+                        self.assertEqual(leaving.status_code, 303, leaving.text)
+                        release.set()
+                        stale = refresh.result(timeout=2)
+                finally:
+                    release.set()
+                    self.application.auth.app.identify = original
+
+                after = self.application.store._db.execute("SELECT COUNT(*) FROM connections").fetchone()[0]
+                self.assertEqual(after, before)
+                self.assertNotIn(granted, FAKE.passwords)
+                self.assertNotIn("is connected", stale.text)
+                if action == "cancel":
+                    self.assertIn("error=access_denied", leaving.headers["location"])
+                else:
+                    self.assertIn("Nextcloud web address", self.client.get(path).text)
+
+    def test_change_during_failed_identity_cleanup_keeps_the_address_step(self):
+        client_id = self.register()
+        _, path, csrf = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        deleting = threading.Event()
+        release = threading.Event()
+        original_identify = self.application.auth.app.identify
+        original_disconnect = self.application.auth.app.on_disconnect
+
+        async def refused_identity(*args, **kwargs):
+            raise self.application.auth.app.CheckError("password_refused")
+
+        async def slow_disconnect(*args, **kwargs):
+            deleting.set()
+            await asyncio.to_thread(release.wait)
+            return await original_disconnect(*args, **kwargs)
+
+        self.application.auth.app.identify = refused_identity
+        self.application.auth.app.on_disconnect = slow_disconnect
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                refresh = pool.submit(self.client.get, path)
+                self.assertTrue(deleting.wait(2), "the granted password delete did not start")
+                changed = self.client.post(path + "/change", data={"csrf": csrf})
+                self.assertEqual(changed.status_code, 303, changed.text)
+                release.set()
+                stale = refresh.result(timeout=2)
+        finally:
+            release.set()
+            self.application.auth.app.identify = original_identify
+            self.application.auth.app.on_disconnect = original_disconnect
+
+        flow = self.application.store.get_flow(path.rsplit("/", 1)[-1])
+        self.assertEqual(flow["step"], "server")
+        self.assertIsNone(flow.get("login"))
+        self.assertNotIn(granted, FAKE.passwords)
+        self.assertNotIn("didn’t connect", stale.text)
+        self.assertIn("Nextcloud web address", self.client.get(path).text)
+
+    def test_a_failed_granted_identity_check_removes_the_app_password(self):
+        client_id = self.register()
+        _, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        original_identify = self.application.auth.app.identify
+
+        async def unreadable_identity(*args, **kwargs):
+            raise RuntimeError("stood-in unreadable identity answer")
+
+        self.application.auth.app.identify = unreadable_identity
+        try:
+            failed = self.client.get(path)
+        finally:
+            self.application.auth.app.identify = original_identify
+
+        self.assertEqual(failed.status_code, 400)
+        self.assertNotIn(granted, FAKE.passwords)
+        self.assertEqual(FAKE.deleted, [granted])
+
     def test_paste_after_grant_access_deletes_only_the_granted_one(self):
         # Grant access was clicked in Nextcloud, but the person pasted an app password instead.
         path, csrf = self.unknown_assistant_waiting()
@@ -392,6 +562,24 @@ class NextcloudFlow(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(FAKE.deleted, [granted])
 
+    def test_revoke_after_the_sweep_still_deletes_the_app_password(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        tok = self.tokens(client_id, self.client.get(path).text, verifier)
+        self.application.store._db.execute("UPDATE tokens SET expires=? WHERE kind='access'", (time.time() - 10,))
+        self.application.store.sweep()
+
+        revoked = self.client.post("/revoke", data={"token": tok["access_token"], "client_id": client_id})
+        self.assertEqual(revoked.status_code, 200)
+        self.assertEqual(FAKE.deleted, [granted])
+        refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                      "refresh_token": tok["refresh_token"],
+                                                      "client_id": client_id})
+        self.assertEqual(refreshed.status_code, 400)
+
     def test_refused_code_exchange_deletes_the_app_password(self):
         for case in ("pkce", "resource"):
             with self.subTest(case=case):
@@ -411,6 +599,287 @@ class NextcloudFlow(unittest.TestCase):
                 r = self.client.post("/token", data=data)
                 self.assertEqual(r.status_code, 400)
                 self.assertEqual(FAKE.deleted, [FAKE.granted_password])
+
+    def test_accented_code_challenge_is_refused_at_authorize(self):
+        client_id = self.register()
+        refused = self.client.get("/authorize", params={
+            "response_type": "code", "client_id": client_id, "redirect_uri": CLAUDE_CB,
+            "code_challenge": "é" + ("a" * 42), "code_challenge_method": "S256",
+            "state": "st-1", "resource": f"{PUBLIC}/mcp", "scope": "read"})
+        self.assertEqual(refused.status_code, 303, refused.text)
+        self.assertIn("error=invalid_request", refused.headers["location"])
+        self.assertTrue(refused.headers["location"].startswith(CLAUDE_CB))
+
+    def test_accented_code_verifier_is_refused_before_the_code_is_used(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        page = self.client.get(path).text
+        code = parse_qs(urlsplit(back_link(page)).query)["code"][0]
+        bad = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                                "redirect_uri": CLAUDE_CB, "code_verifier": "é" + ("a" * 42),
+                                                "client_id": client_id})
+        self.assertEqual(bad.status_code, 400, bad.text)
+        self.assertEqual(FAKE.deleted, [])
+        good = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                                 "redirect_uri": CLAUDE_CB, "code_verifier": verifier,
+                                                 "client_id": client_id})
+        self.assertEqual(good.status_code, 200, good.text)
+
+    def test_expired_code_exchange_deletes_the_app_password(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        done = self.client.get(path).text
+        code = parse_qs(urlsplit(back_link(done)).query)["code"][0]
+        self.application.store._db.execute("UPDATE codes SET expires=?", (time.time() - 10,))
+
+        r = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                              "redirect_uri": CLAUDE_CB, "code_verifier": verifier,
+                                              "client_id": client_id})
+
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(FAKE.deleted, [FAKE.granted_password])
+
+    def test_old_reused_refresh_token_deletes_the_app_password(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+        granted = FAKE.granted_password
+        refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                       "refresh_token": tokens["refresh_token"],
+                                                       "client_id": client_id})
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.application.store._db.execute(
+            "UPDATE tokens SET used=? WHERE kind='refresh' AND used IS NOT NULL", (time.time() - 61,))
+
+        repeated = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                     "refresh_token": tokens["refresh_token"],
+                                                     "client_id": client_id})
+
+        self.assertEqual(repeated.status_code, 400)
+        self.assertEqual(FAKE.deleted, [granted])
+
+    def test_recent_refresh_retry_keeps_the_connection_usable(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+
+        first = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                  "refresh_token": tokens["refresh_token"],
+                                                  "client_id": client_id})
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        other_client = self.register()
+        refused = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": other_client})
+        self.assertEqual(refused.status_code, 400)
+        retried = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": client_id})
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(self.mcp(first.json()["access_token"], "tools/list").status_code, 200)
+        self.assertEqual(self.mcp(retried.json()["access_token"], "tools/list").status_code, 200)
+        self.assertEqual(FAKE.deleted, [])
+
+    def test_a_replaced_refresh_cannot_open_a_database_copy(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+        refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                      "refresh_token": tokens["refresh_token"],
+                                                      "client_id": client_id})
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.application.store._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        copy = sqlite3.connect(f"file:{self.application.store._path}?mode=ro", uri=True)
+        row = copy.execute("SELECT conn_id, client_id, resource, scope, wrapped, family FROM tokens "
+                           "WHERE token_hash=? AND kind='refresh'", (digest(tokens["refresh_token"]),)).fetchone()
+        copy.close()
+        try:
+            data_key = _unwrap(tokens["refresh_token"], bytes(row[4]))
+        except StoreError:
+            data_key = None
+        if data_key is not None:
+            opened = self.application.store.get_connection(Grant(
+                conn_id=row[0], client_id=row[1], resource=row[2], scope=row[3], data_key=data_key, family=row[5]))
+            self.assertNotEqual(opened.secret.get("app_password"), granted)
+        self.assertIsNone(data_key)
+        self.assertEqual(self.mcp(refreshed.json()["access_token"], "tools/list").status_code, 200)
+
+    def test_refusing_an_unknown_assistant_stops_one_already_connected(self):
+        redirect = "https://unknown.example/callback"
+        client_id = self.register(redirect=redirect, name="Other")
+        verifier, path, _ = self.to_key_step(client_id, redirect=redirect)
+        self.client.get(path)
+        FAKE.granted = True
+        polled = self.client.get(path)
+        if polled.status_code == 303:
+            polled = self.client.get(polled.headers["location"])
+        if "allow" in polled.text:
+            allowed = self.client.post(path + "/allow", data={"csrf": csrf_of(polled.text)})
+            self.assertIn(allowed.status_code, (200, 303), allowed.text)
+            polled = allowed if allowed.status_code == 200 else self.client.get(allowed.headers["location"])
+        tokens = self.tokens(client_id, polled.text, verifier, redirect=redirect)
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        listed_id = self.register()
+        listed_verifier, listed_path, _ = self.to_key_step(listed_id)
+        self.client.get(listed_path)
+        FAKE.handed_out = False
+        listed_page = self.client.get(listed_path)
+        listed = self.tokens(listed_id, listed_page.text, listed_verifier)
+        saved = self.application.auth.s
+        try:
+            self.application.auth.s = replace(saved, other_assistants=False)
+            stopped = self.mcp(tokens["access_token"], "tools/list")
+            self.assertEqual(stopped.status_code, 401)
+            refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                          "refresh_token": tokens["refresh_token"],
+                                                          "client_id": client_id})
+            self.assertEqual(refreshed.status_code, 401, refreshed.text)
+            self.assertEqual(self.mcp(listed["access_token"], "tools/list").status_code, 200)
+            kept = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                     "refresh_token": listed["refresh_token"],
+                                                     "client_id": listed_id})
+            self.assertEqual(kept.status_code, 200, kept.text)
+        finally:
+            self.application.auth.s = saved
+
+    def test_an_unlisted_return_address_stops_when_other_assistants_are_turned_off(self):
+        unlisted = "https://unknown.example/callback"
+        registered = self.client.post("/register", json={"redirect_uris": [CLAUDE_CB, unlisted], "client_name": "Mixed",
+                                                         "token_endpoint_auth_method": "none",
+                                                         "grant_types": ["authorization_code", "refresh_token"]})
+        self.assertEqual(registered.status_code, 201, registered.text)
+        client_id = registered.json()["client_id"]
+        verifier, path, _ = self.to_key_step(client_id, redirect=unlisted)
+        self.client.get(path)
+        FAKE.granted = True
+        polled = self.client.get(path)
+        if polled.status_code == 303:
+            polled = self.client.get(polled.headers["location"])
+        if "allow" in polled.text:
+            allowed = self.client.post(path + "/allow", data={"csrf": csrf_of(polled.text)})
+            self.assertIn(allowed.status_code, (200, 303), allowed.text)
+            polled = allowed if allowed.status_code == 200 else self.client.get(allowed.headers["location"])
+        tokens = self.tokens(client_id, polled.text, verifier, redirect=unlisted)
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        listed_verifier, listed_path, _ = self.to_key_step(client_id)
+        self.client.get(listed_path)
+        FAKE.handed_out = False
+        listed = self.tokens(client_id, self.client.get(listed_path).text, listed_verifier)
+        saved = self.application.auth.s
+        try:
+            self.application.auth.s = replace(saved, other_assistants=False)
+            stopped = self.mcp(tokens["access_token"], "tools/list")
+            self.assertEqual(stopped.status_code, 401)
+            refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                          "refresh_token": tokens["refresh_token"],
+                                                          "client_id": client_id})
+            self.assertEqual(refreshed.status_code, 401, refreshed.text)
+            used = self.application.store._db.execute(
+                "SELECT used FROM tokens WHERE token_hash=? AND kind='refresh'",
+                (digest(tokens["refresh_token"]),)).fetchone()
+            self.assertIsNotNone(used)
+            self.assertIsNone(used[0])
+            self.application.auth.s = saved
+            again = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                      "refresh_token": tokens["refresh_token"],
+                                                      "client_id": client_id})
+            self.assertEqual(again.status_code, 200, again.text)
+            self.application.auth.s = replace(saved, other_assistants=False)
+            self.assertEqual(self.mcp(listed["access_token"], "tools/list").status_code, 200)
+            kept = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                     "refresh_token": listed["refresh_token"],
+                                                     "client_id": client_id})
+            self.assertEqual(kept.status_code, 200, kept.text)
+        finally:
+            self.application.auth.s = saved
+
+    def test_a_stopped_code_exchange_can_still_be_finished(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        page = self.client.get(path).text
+        code = parse_qs(urlsplit(back_link(page)).query)["code"][0]
+        original = self.application.store.issue_tokens
+
+        def stop_once(grant):
+            self.application.store.issue_tokens = original
+            raise RuntimeError("stood-in stop before the new pair")
+
+        self.application.store.issue_tokens = stop_once
+        stopped = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                                    "redirect_uri": CLAUDE_CB, "code_verifier": verifier,
+                                                    "client_id": client_id})
+        self.assertEqual(stopped.status_code, 400, stopped.text)
+        self.assertEqual(FAKE.deleted, [])
+        finished = self.client.post("/token", data={"grant_type": "authorization_code", "code": code,
+                                                     "redirect_uri": CLAUDE_CB, "code_verifier": verifier,
+                                                     "client_id": client_id})
+        self.assertEqual(finished.status_code, 200, finished.text)
+        self.assertEqual(self.mcp(finished.json()["access_token"], "tools/list").status_code, 200)
+
+    def test_a_stopped_refresh_keeps_the_sign_in(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        granted = FAKE.granted_password
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+        original = self.application.store.issue_tokens
+
+        def stop_once(grant):
+            self.application.store.issue_tokens = original
+            raise RuntimeError("stood-in stop before the new pair")
+
+        self.application.store.issue_tokens = stop_once
+        stopped = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": client_id})
+        self.assertEqual(stopped.status_code, 400, stopped.text)
+        self.application.store._db.execute(
+            "UPDATE tokens SET used=? WHERE kind='refresh' AND used IS NOT NULL", (time.time() - 61,))
+        retried = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": client_id})
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(FAKE.deleted, [])
+        self.assertIn(granted, FAKE.passwords)
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        self.assertEqual(self.mcp(retried.json()["access_token"], "tools/list").status_code, 200)
+
+    def test_refused_refresh_resource_leaves_existing_tokens_usable(self):
+        client_id = self.register()
+        verifier, path, _ = self.to_key_step(client_id)
+        self.client.get(path)
+        FAKE.granted = True
+        tokens = self.tokens(client_id, self.client.get(path).text, verifier)
+
+        refused = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                    "refresh_token": tokens["refresh_token"],
+                                                    "client_id": client_id,
+                                                    "resource": f"{PUBLIC}/other.example.com/mcp"})
+
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(refused.json()["error"], "invalid_target")
+        self.assertEqual(self.mcp(tokens["access_token"], "tools/list").status_code, 200)
+        refreshed = self.client.post("/token", data={"grant_type": "refresh_token",
+                                                       "refresh_token": tokens["refresh_token"],
+                                                       "client_id": client_id,
+                                                       "resource": f"{PUBLIC}/mcp"})
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        self.assertEqual(FAKE.deleted, [])
 
     def test_waiting_sign_ins_share_the_server_fairly(self):
         # A server's poll budget is shared: sign-ins that used it up never starve another one.

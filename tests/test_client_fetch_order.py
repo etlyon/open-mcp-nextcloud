@@ -1,11 +1,15 @@
 """Client metadata is fetched only after local checks. No network or account."""
 
+import asyncio
+import json
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
+
+import httpx
 
 from starlette.requests import Request
 
@@ -50,6 +54,44 @@ def get(params: dict[str, str]) -> Request:
         "type": "http", "method": "GET", "path": "/authorize", "headers": [],
         "client": ("203.0.113.7", 1), "query_string": urlencode(params).encode(),
     })
+
+
+class _Body:
+    def __init__(self, status: int, content: bytes):
+        self._status = status
+        self._content = content
+
+    async def __aenter__(self):
+        return httpx.Response(self._status, content=self._content, request=httpx.Request("GET", LISTED))
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+class _Site:
+    def __init__(self, status: int, content: bytes = b""):
+        self._status = status
+        self._content = content
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    def stream(self, *_args, **_kwargs):
+        return _Body(self._status, self._content)
+
+
+class _OutageThenDocument:
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, *_args, **_kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            raise httpx.ConnectError("stood-in outage")
+        return _Site(200, json.dumps(VALID_DOCUMENT).encode())
 
 
 def post(path: str, values: dict[str, str]) -> Request:
@@ -126,6 +168,41 @@ class ClientFetchOrder(unittest.IsolatedAsyncioTestCase):
             }))
         self.assertEqual(response.status_code, 400)
         self.assertIsNone(auth.store.get_client(LISTED))
+
+    async def test_a_stored_document_still_starts_a_sign_in_when_the_site_is_down(self):
+        auth = self.auth()
+        auth.store.save_client(LISTED, "cimd", {**VALID_DOCUMENT, "_fetched": 0})
+        site = _OutageThenDocument()
+        with patch.object(clients.net, "client_for", side_effect=site):
+            response = await auth.authorize(get({
+                "response_type": "code",
+                "client_id": LISTED,
+                "redirect_uri": "http://127.0.0.1/callback",
+                "code_challenge": "c" * 43,
+                "code_challenge_method": "S256",
+            }))
+            self.assertEqual(response.status_code, 302, response.body)
+            self.assertTrue(response.headers["location"].startswith("/connect/"))
+            pending = [task for task in clients._REFRESHES if not task.done()]
+            if pending:
+                await asyncio.gather(*pending)
+        self.assertGreaterEqual(site.calls, 2)
+        self.assertGreater(float(auth.store.get_client(LISTED)[1]["_fetched"]), 0)
+
+    async def test_a_removed_document_does_not_start_from_the_old_copy(self):
+        auth = self.auth()
+        auth.store.save_client(LISTED, "cimd", {**VALID_DOCUMENT, "_fetched": 0})
+        with patch.object(clients.net, "client_for", return_value=_Site(404)):
+            response = await auth.authorize(get({
+                "response_type": "code",
+                "client_id": LISTED,
+                "redirect_uri": "http://127.0.0.1/callback",
+                "code_challenge": "c" * 43,
+                "code_challenge_method": "S256",
+            }))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(clients._REFRESHES, set())
+        self.assertEqual(auth.store.get_client(LISTED)[1]["_fetched"], 0)
 
 
 if __name__ == "__main__":

@@ -214,6 +214,14 @@ def client_ip(request: Request) -> str:
     return str(parsed)
 
 
+# RFC 7636: a code verifier is 43 to 128 unreserved characters. The S256 challenge is the same set.
+_PKCE_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+
+def _pkce_piece(value: str) -> bool:
+    return 43 <= len(value) <= 128 and all(character in _PKCE_ALPHABET for character in value)
+
+
 def _b64url_sha256(value: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(value.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
@@ -422,22 +430,26 @@ class AuthServer:
             redirect_uri = client.redirect_uris[0]
         if not client_registry.redirect_allowed(client, redirect_uri):
             return self._error_page(request, "bad_request")
-        # From here on, errors go back to the assistant (with state and iss), if it is one we know: a stranger's
-        # registration must not make this address send people on to a place of its choice.
+        # From here on, errors go back to the assistant only when this return address is one it lists.
+        # A document on a known host, or a registration, must not send people on to some other address.
         state = q.get("state")
         assistant = client_registry.known_assistant(self.s, client, redirect_uri)
         if assistant is None and not self.s.other_assistants:
             return self._error_page(request, "not_allowed", 403)
+        listed_return = assistant is not None and (
+            redirect_uri in assistant.redirect_uris
+            or (assistant.loopback and client_registry.is_loopback(redirect_uri))
+        )
 
         def refuse(error: str, description: str | None = None) -> Response:
-            if assistant is None:
+            if not listed_return:
                 return self._error_page(request, "bad_request")
             return self._client_redirect(redirect_uri, {"error": error, "error_description": description, "state": state})
 
         if q.get("response_type") != "code":
             return refuse("unsupported_response_type")
         challenge, method = q.get("code_challenge", ""), q.get("code_challenge_method", "")
-        if not challenge or method != "S256" or not (43 <= len(challenge) <= 128):
+        if method != "S256" or not _pkce_piece(challenge):
             return refuse("invalid_request", "PKCE S256 is required")
         resource = q.get("resource") or f"{self.s.public_url}/mcp"
         valid, fixed_host = self.parse_resource(resource)
@@ -590,6 +602,14 @@ class AuthServer:
                 flow["error_detail"] = getattr(exc, "detail", "") or ""
                 self.store.update_flow(flow_id, flow)
                 return self._failed(request, flow_id, flow, exc.code)
+            current = self.store.get_flow(flow_id)
+            if current is None:
+                return self._error_page(request, "expired", 400)
+            if (current.get("step") != "key" or current.get("server_url") != flow.get("server_url")
+                    or current.get("paste") or current.get("login")):
+                return self._render(request, flow_id, current)
+            flow = current
+            starts = int(flow.get("login_starts", 0))
             flow["login"] = {"flow_token": started.flow_token, "started": now, "polled": now, "server": flow["server_url"],
                              "poll": self.store.seal_flow_value(flow_id, cookie_key, {"poll_token": started.poll_token})}
             flow["login_starts"] = starts + 1
@@ -613,10 +633,31 @@ class AuthServer:
         login["polled"] = now
         self.store.update_flow(flow_id, flow)
         self._polls_in_flight.add(flow_id)
+
+        def current_waiting_flow() -> dict[str, Any] | None:
+            current = self.store.get_flow(flow_id)
+            current_login = current.get("login") if current else None
+            if (not current or current.get("step") != "key" or not current_login
+                    or current.get("server_url") != flow.get("server_url")
+                    or current_login.get("poll") != login.get("poll")):
+                return None
+            return current
+
+        def current_page() -> Response:
+            current = self.store.get_flow(flow_id)
+            return (self._render(request, flow_id, current) if current
+                    else self._error_page(request, "expired", 400))
+
         try:
             poll_token = self.store.open_flow_value(flow_id, cookie_key, login.get("poll", ""))["poll_token"]
             granted = await self.app.poll_login(flow["server_url"], poll_token, denied_hosts=self._denied)
         except (StoreError, KeyError, net.AddressError, self.app.CheckError) as exc:
+            current = current_waiting_flow()
+            if current is None:
+                return current_page()
+            flow = current
+            if getattr(exc, "code", "") in ("timeout", "login_wait"):
+                return self._render(request, flow_id, flow)
             flow["login"] = None
             self._stop_waiting(host, flow_id)
             flow["error_detail"] = getattr(exc, "detail", "") or ""
@@ -624,19 +665,43 @@ class AuthServer:
             return self._failed(request, flow_id, flow, getattr(exc, "code", "login_failed"))
         finally:
             self._polls_in_flight.discard(flow_id)
+        current = current_waiting_flow()
+        if current is None:
+            if granted:
+                login_name, key = granted
+                await self._disconnect(flow["server_url"], self.app.secret(key, _Granted(login_name)))
+            return current_page()
+        flow = current
+        login = flow["login"]
         if granted is None:
             return self._render(request, flow_id, flow)  # still waiting
         login_name, key = granted
-        flow["login"] = None                         # the app hands its answer out once
-        self._stop_waiting(host, flow_id)
         try:
             identity = await self.app.identify(flow["server_url"], key, login_name, denied_hosts=self._denied)
-        except (net.AddressError, self.app.CheckError) as exc:
+        except Exception as exc:
+            current = current_waiting_flow()
             # Granted but unusable: do not leave the new secret alive in the app.
             await self._disconnect(flow["server_url"], self.app.secret(key, _Granted(login_name)))
+            if not isinstance(exc, (net.AddressError, self.app.CheckError)):
+                raise
+            if current is None:
+                return current_page()
+            current = current_waiting_flow()
+            if current is None:
+                return current_page()
+            flow = current
+            flow["login"] = None
+            self._stop_waiting(host, flow_id)
             flow["error_detail"] = getattr(exc, "detail", "") or ""
             self.store.update_flow(flow_id, flow)
             return self._failed(request, flow_id, flow, exc.code)
+        current = current_waiting_flow()
+        if current is None:
+            await self._disconnect(flow["server_url"], self.app.secret(key, _Granted(login_name)))
+            return current_page()
+        flow = current
+        flow["login"] = None                         # the app hands its answer out once
+        self._stop_waiting(host, flow_id)
         # The app made this secret for us: delete it on cancel, on the server that made it (never another).
         flow.update(granted=True, granted_server=flow["server_url"])
         return self._identified(request, flow_id, flow, cookie_key, key, identity)
@@ -934,38 +999,78 @@ class AuthServer:
         client = await self._client_auth(request, form)
         if isinstance(client, Response):
             return client
+        if not self.s.other_assistants and not client_registry.connection_is_listed(
+                self.s, client, self._presented_return(form, client)):
+            return self._token_error("invalid_client", 401)
         grant_type = form.get("grant_type")
         if grant_type == "authorization_code":
-            grant = self.store.take_code(str(form.get("code", "")))
-            if grant is None:
-                return self._token_error("invalid_grant")
-            # The code is used up: on any refusal below, its connection can never be opened again. Drop it,
-            # with the app's disconnect (the app password granted moments ago must not stay alive).
-            if grant.client_id != client.client_id or str(form.get("redirect_uri", grant.redirect_uri)) != grant.redirect_uri:
-                await self._drop_connection(grant)
-                return self._token_error("invalid_grant")
             verifier = str(form.get("code_verifier", ""))
-            if not (43 <= len(verifier) <= 128) or not hmac.compare_digest(_b64url_sha256(verifier), grant.code_challenge):
-                await self._drop_connection(grant)
+            if not _pkce_piece(verifier):
                 return self._token_error("invalid_grant", description="PKCE verification failed")
-            resource = form.get("resource")
-            if resource and resource != grant.resource:
+            # The code is deleted in the same commit as the new pair. A stop between them puts the code back.
+            reason = "missing"
+            issued = None
+            with self.store._tx():
+                grant = self.store.take_code(str(form.get("code", "")))
+                if grant is None:
+                    reason = "missing"
+                elif grant.expired:
+                    reason = "expired"
+                elif grant.client_id != client.client_id or str(form.get("redirect_uri", grant.redirect_uri)) != grant.redirect_uri:
+                    reason = "mismatch"
+                elif not _text_equal(_b64url_sha256(verifier), grant.code_challenge):
+                    reason = "pkce"
+                elif (resource := form.get("resource")) and resource != grant.resource:
+                    reason = "resource"
+                else:
+                    reason = ""
+                    issued = self.store.issue_tokens(grant)
+            if reason == "missing":
+                return self._token_error("invalid_grant")
+            if reason == "resource":
                 await self._drop_connection(grant)
                 return self._token_error("invalid_target")
-            access, refresh, ttl = self.store.issue_tokens(grant)
+            if reason:
+                # The code is used up: its connection can never be opened again. Drop it, with the app's
+                # disconnect (the app password granted moments ago must not stay alive).
+                await self._drop_connection(grant)
+                if reason == "pkce":
+                    return self._token_error("invalid_grant", description="PKCE verification failed")
+                return self._token_error("invalid_grant")
+            access, refresh, ttl = issued
             self.limits.release("token", ip, reservation)
             return self._token_response(access, refresh, ttl, grant.scope)
         if grant_type == "refresh_token":
-            grant = self.store.rotate_refresh(str(form.get("refresh_token", "")), client.client_id)
+            resource = form.get("resource") or None
+            issued = None
+            with self.store._tx():
+                grant = self.store.rotate_refresh(str(form.get("refresh_token", "")), client.client_id, resource)
+                if grant is not None and not grant.reused and not grant.mismatched:
+                    issued = self.store.issue_tokens(grant)
             if grant is None:
                 return self._token_error("invalid_grant")
-            resource = form.get("resource")
-            if resource and resource != grant.resource:
+            if grant.reused:
+                await self._drop_connection(grant)
+                return self._token_error("invalid_grant")
+            if grant.mismatched:
                 return self._token_error("invalid_target")
-            access, refresh, ttl = self.store.issue_tokens(grant)
+            access, refresh, ttl = issued
             self.limits.release("token", ip, reservation)
             return self._token_response(access, refresh, ttl, grant.scope)
         return self._token_error("unsupported_grant_type")
+
+    def _presented_return(self, form: dict[str, str], client: Any) -> str:
+        """The return address of this token request, without using the code or the refresh."""
+        if client.kind == "cimd":
+            return ""
+        kind = form.get("grant_type")
+        if kind == "authorization_code":
+            found = self.store.code_redirect(str(form.get("code", "")))
+        elif kind == "refresh_token":
+            found = self.store.refresh_return(str(form.get("refresh_token", "")))
+        else:
+            found = None
+        return found or ""
 
     async def revoke(self, request: Request) -> Response:
         ip = client_ip(request)
@@ -1085,6 +1190,16 @@ class ResourceGate:
             # A server taken off the operator's list stops working at once.
             host = (urlsplit(connection.server).hostname or "").lower()
             if not self.auth.s.server_allowed(host):
+                connection = None
+        if connection is not None and not self.auth.s.other_assistants:
+            # An assistant taken off the list stops working at once, as a server does.
+            try:
+                client = await client_registry.load_client(connection.client_id, self.auth.store, self.auth.s,
+                                                            fetch_missing=False)
+            except client_registry.ClientError:
+                client = None
+            if client is None or not client_registry.connection_is_listed(
+                    self.auth.s, client, connection.return_uri):
                 connection = None
         allowed = getattr(self.auth.app, "connection_allowed", None)
         if connection is not None and allowed is not None and not allowed(connection):
