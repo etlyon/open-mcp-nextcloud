@@ -72,7 +72,6 @@ CREATE TABLE IF NOT EXISTS journal (
     PRIMARY KEY (account, tool, key)
 )
 """
-SCHEMA_VERSION = 1
 
 
 class JournalUnavailable(Exception):
@@ -118,15 +117,7 @@ def _connect() -> sqlite3.Connection:
     except sqlite3.Error as exc:
         raise JournalUnavailable(type(exc).__name__) from exc
     try:
-        version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, SCHEMA_VERSION):
-            raise JournalUnavailable("unsupported schema")
-        connection.executescript(_SCHEMA)
-        if version == 0:
-            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-    except JournalUnavailable:
-        connection.close()
-        raise
+        connection.execute(_SCHEMA)
     except sqlite3.Error as exc:
         connection.close()
         raise JournalUnavailable(type(exc).__name__) from exc

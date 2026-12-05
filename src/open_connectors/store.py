@@ -96,7 +96,6 @@ CREATE INDEX IF NOT EXISTS tokens_conn ON tokens(conn_id);
 CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family);
 """
 
-SCHEMA_VERSION = 1
 FLOW_SECONDS = 20 * 60
 CODE_SECONDS = 60
 REFRESH_RETRY_SECONDS = 60
@@ -201,16 +200,10 @@ class Store:
             os.close(fd)
         self._db = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
-        version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, SCHEMA_VERSION):
-            self._db.close()
-            raise StoreError("connection storage has an unsupported schema")
         self._db.executescript(SCHEMA)
         columns = {row[1] for row in self._db.execute("PRAGMA table_info(connections)")}
         if "return_uri" not in columns:
             self._db.execute("ALTER TABLE connections ADD COLUMN return_uri TEXT NOT NULL DEFAULT ''")
-        if version == 0:
-            self._db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _tx(self):
         """One write transaction. A nested call joins the transaction already open."""
