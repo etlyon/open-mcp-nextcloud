@@ -27,9 +27,10 @@ def write_tree(dest: Path, debs: list[Path], *, origin: str, now: str) -> None:
         folder = dest / "dists" / "stable" / "main" / f"binary-{arch}"
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "Packages").write_bytes(body)
-        (folder / "Packages.gz").write_bytes(gzip.compress(body))
+        packed_path = folder / "Packages.gz"
+        packed_path.write_bytes(gzip.compress(body))
         listed.append((f"main/binary-{arch}/Packages", body))
-        listed.append((f"main/binary-{arch}/Packages.gz", gzip.compress(body)))
+        listed.append((f"main/binary-{arch}/Packages.gz", packed_path.read_bytes()))
     (dest / "dists" / "stable" / "Release").write_text(_release(origin, now, by_arch, listed), encoding="utf-8")
 
 

@@ -1,4 +1,5 @@
 """A static Pages tree lists a package. No network, no signing key."""
+import gzip
 import hashlib
 import subprocess
 import tempfile
@@ -31,9 +32,22 @@ class AptTree(unittest.TestCase):
         self.addCleanup(box.cleanup)
         deb = stand_in(Path(box.name))
         dest = Path(box.name) / "pages"
-        write_tree(dest, [deb], origin="open-mcp-nextcloud", now="Thu, 01 Jan 2026 00:00:00 +0000")
+        real = gzip.compress
+        # A later compression of the same index is different bytes. Release must name the file.
+        stamps = iter((1_700_000_000, 1_700_000_010))
+
+        def compress(data, compresslevel=9, *, mtime=None):
+            return real(data, compresslevel, mtime=next(stamps))
+
+        gzip.compress = compress
+        try:
+            write_tree(dest, [deb], origin="open-mcp-nextcloud", now="Thu, 01 Jan 2026 00:00:00 +0000")
+        finally:
+            gzip.compress = real
         listed = dest / "pool" / "main" / deb.name
-        packages = (dest / "dists" / "stable" / "main" / "binary-all" / "Packages").read_text(encoding="utf-8")
+        index = dest / "dists" / "stable" / "main" / "binary-all"
+        packages = (index / "Packages").read_text(encoding="utf-8")
+        packed = (index / "Packages.gz").read_bytes()
         release = (dest / "dists" / "stable" / "Release").read_text(encoding="utf-8")
         self.assertTrue(listed.is_file())
         self.assertIn("Package: open-mcp-nextcloud\n", packages)
@@ -42,6 +56,10 @@ class AptTree(unittest.TestCase):
         self.assertIn(f"Size: {listed.stat().st_size}\n", packages)
         self.assertIn(f"SHA256: {hashlib.sha256(listed.read_bytes()).hexdigest()}\n", packages)
         self.assertIn("Components: main\n", release)
+        self.assertIn(
+            f" {hashlib.sha256(packed).hexdigest()} {len(packed)} main/binary-all/Packages.gz\n",
+            release,
+        )
         self.assertNotIn("BEGIN PGP", release)
         self.assertFalse((dest / "dists" / "stable" / "Release.gpg").exists())
 
