@@ -1,0 +1,10 @@
+Origin: open-mcp-nextcloud
+Label: open-mcp-nextcloud
+Suite: stable
+Codename: stable
+Architectures: all
+Components: main
+Date: Mon, 07 Dec 2026 04:10:00 +0000
+SHA256:
+ bd8595ec15d8c1b9eb6eab32a1c8f1de384b97628a4c91c624dd7aaac366b9f9 404 main/binary-all/Packages
+ 583af5ccbfb5acc78f256208d7f0ffe4dacdf34802255b4ac1263230fa6ac53f 316 main/binary-all/Packages.gz

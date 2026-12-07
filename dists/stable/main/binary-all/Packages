@@ -1,0 +1,11 @@
+Package: open-mcp-nextcloud
+Version: 0.2.2
+Architecture: all
+Maintainer: Open Connectors <packages@example.invalid>
+Depends: python3 (>= 3.12), python3-venv
+Filename: pool/main/open-mcp-nextcloud_0.2.2_all.deb
+Size: 124022
+SHA256: 9a722b6974b1b275905ced2e5f4a23bee714896b9055cbd4ef47c57dd7c5d19a
+MD5sum: 809bfb32c860b3016973623e9f17d62c
+Description: Connect an AI assistant to your own Nextcloud files.
+
