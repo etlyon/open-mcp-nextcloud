@@ -1,6 +1,8 @@
 # Security review
 
-Version **0.2.4** lets the operator open the account or server list for an exact assistant callback. Tests exercise the configured callback, a different callback on the same host, and access after removing the opt-in.
+Version **0.2.5** returns the existing decline for a repeat Not now in the same authenticated browser and form for 60 seconds. The sign-in still ends and its temporary app password is removed once. Tests cover a missing browser binding, invalid form token and overlapping submissions.
+
+Version 0.2.4 lets the operator open the account or server list for an exact assistant callback. Tests exercise the configured callback, a different callback on the same host, and access after removing the opt-in.
 
 Version `v0.2.3` changes file writes so they can create files without replacing them. The file write tests check that creating a file succeeds, and that replacing a file still requires confirmation.
 
