@@ -150,10 +150,10 @@ class NextcloudTools(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(gone["deleted_to_trash"])
 
     async def test_a_destructive_write_mark_asks_before_a_new_hub_file_is_saved(self):
-        """A destructive write mark asked before a new Hub file was saved.
+        """A destructive write mark asked before a new Nextcloud file was saved.
 
-        A new file is saved at once, the answer names the path, and the Hub
-        write itself is create-only. An existing file is left as it is, and
+        A new file is saved at once, the answer names the path, and the
+        Nextcloud write is create-only. An existing file is left as it is, and
         replacing it still asks.
         """
         from open_connectors.policy import Policy, scope_allows, tool_scope

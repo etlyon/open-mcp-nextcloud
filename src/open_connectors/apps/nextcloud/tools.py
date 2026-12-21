@@ -925,7 +925,7 @@ async def _put_file(params: WriteInput, *, create_only: bool) -> str:
             return f"Error: Upload exceeds the {MAX_DOWNLOAD_BYTES:,}-byte safety limit."
         headers = {"Content-Type": content_type}
         if create_only:
-            # The Hub refuses the write when the file exists. This is not a check followed by a write.
+            # Ask Nextcloud to create the file only if the path is absent.
             headers["If-None-Match"] = "*"
         try:
             await _request("PUT", _url(clean_path), timeout=300.0, headers=headers, content=data)

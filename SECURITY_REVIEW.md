@@ -1,6 +1,8 @@
 # Security review
 
-This page is about version **0.2.2**, the version published here (tag `v0.2.2`). It is evidence, not a certification of every installation.
+Version **0.2.3** changes file writes so they can create files without replacing them. The file write tests check that creating a file succeeds, and that replacing a file still requires confirmation.
+
+The findings and automated results below cover the earlier `v0.2.2` release.
 
 ## Result
 
