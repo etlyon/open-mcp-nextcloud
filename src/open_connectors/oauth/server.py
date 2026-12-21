@@ -16,6 +16,7 @@ bound to exactly one connection and one resource address.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextvars
 import hashlib
@@ -252,6 +253,8 @@ class _Granted:
 
 
 class AuthServer:
+    CANCEL_RETRY_SECONDS = 60
+
     def __init__(self, settings: Settings, store: Store, app: Any):
         """``app`` is the app adapter: ``.NAME``, ``.check_address``, ``.identify``, ``.open_url``, ``.remote_user``, ``.display``.
 
@@ -270,6 +273,8 @@ class AuthServer:
         self.limits = RateLimiter()
         self._waiting: dict[str, dict[str, float]] = {}     # server host -> {sign-in: last refresh}
         self._polls_in_flight: set[str] = set()
+        self._cancelling: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._cancelled: dict[str, tuple[float, dict[str, Any]]] = {}
 
     # ------------------------------------------------------------------ resources
     def parse_resource(self, resource: str) -> tuple[bool, str | None]:
@@ -482,21 +487,27 @@ class AuthServer:
         return "__Host-oc-" + hashlib.sha256(flow_id.encode()).hexdigest()[:16]
 
     # ------------------------------------------------------------------ the pages
-    def _load_flow(self, request: Request) -> tuple[str, dict[str, Any], str] | Response:
+    def _load_flow(self, request: Request, *, allow_cancelled: bool = False) -> tuple[str, dict[str, Any], str] | Response:
         flow_id = request.path_params["flow_id"]
+        if not allow_cancelled and flow_id in self._cancelling:
+            return self._error_page(request, "expired", 400)
         flow = self.store.get_flow(flow_id)
+        retry = self._cancel_receipt(flow_id) if allow_cancelled and flow is None else None
+        if retry is not None:
+            flow = retry
         cookie_key = request.cookies.get(self._cookie_name(flow_id), "")
         if not flow or not cookie_key or not hmac.compare_digest(flow.get("cookie_check", ""), digest(cookie_key)):
             return self._error_page(request, "expired", 400)
-        self.store.touch_flow(flow_id)
-        flow["_touched"] = True
+        if retry is None:
+            self.store.touch_flow(flow_id)
+            flow["_touched"] = True
         return flow_id, flow, cookie_key
 
-    async def _checked_post(self, request: Request) -> tuple[str, dict[str, Any], str, Any] | Response:
+    async def _checked_post(self, request: Request, *, allow_cancelled: bool = False) -> tuple[str, dict[str, Any], str, Any] | Response:
         site = request.headers.get("sec-fetch-site")
         if site not in (None, "same-origin"):
             return self._error_page(request, "bad_request", 403)
-        loaded = self._load_flow(request)
+        loaded = self._load_flow(request, allow_cancelled=allow_cancelled)
         if isinstance(loaded, Response):
             return loaded
         flow_id, flow, cookie_key = loaded
@@ -904,7 +915,7 @@ class AuthServer:
 
     def _finish(self, flow_id: str, flow: dict[str, Any], cookie_key: str, request: Request | None = None) -> Response:
         try:
-            secret = self.store.flow_secret(flow_id, cookie_key)
+            secret = None if flow_id in self._cancelling else self.store.flow_secret(flow_id, cookie_key)
         except StoreError:
             secret = None
         if not secret:
@@ -926,16 +937,49 @@ class AuthServer:
         LOG.info("connection created app=%s", self.app.NAME)
         return response
 
+    def _cancel_receipt(self, flow_id: str) -> dict[str, Any] | None:
+        now = time.monotonic()
+        while self._cancelled:
+            oldest = next(iter(self._cancelled))
+            if self._cancelled[oldest][0] > now:
+                break
+            self._cancelled.pop(oldest)
+        receipt = self._cancelled.get(flow_id)
+        return receipt[1] if receipt else None
+
+    async def _cancel_flow(self, flow_id: str, flow: dict[str, Any], cookie_key: str) -> dict[str, Any]:
+        try:
+            await self._drop_pending_login(flow_id, flow, cookie_key)
+            await self._drop_granted(flow_id, flow, cookie_key)
+            self.store.end_flow(flow_id)
+            # Retain only the authenticated decline for a retry of this POST.
+            self._cancel_receipt(flow_id)
+            if len(self._cancelled) >= max(1, self.s.max_open_flows):
+                self._cancelled.pop(next(iter(self._cancelled)))
+            receipt = {key: flow[key] for key in ("cookie_check", "csrf", "redirect_uri", "state")}
+            self._cancelled[flow_id] = (time.monotonic() + self.CANCEL_RETRY_SECONDS, receipt)
+            return receipt
+        finally:
+            self._cancelling.pop(flow_id, None)
+
     async def post_cancel(self, request: Request) -> Response:
-        checked = await self._checked_post(request)
+        checked = await self._checked_post(request, allow_cancelled=True)
         if isinstance(checked, Response):
             return checked
-        flow_id, flow, cookie_key, _ = checked
-        await self._drop_pending_login(flow_id, flow, cookie_key)   # nothing stays behind in the app
-        await self._drop_granted(flow_id, flow, cookie_key)
-        self.store.end_flow(flow_id)
-        response = self._client_redirect(flow["redirect_uri"], {"error": "access_denied", "state": flow.get("state", "")})
-        response.delete_cookie(self._cookie_name(flow_id), path="/", secure=True, httponly=True, samesite="lax")
+        flow_id, _, cookie_key, _ = checked
+        receipt = self._cancel_receipt(flow_id)
+        if receipt is None:
+            pending = self._cancelling.get(flow_id)
+            if pending is None:
+                flow = self.store.get_flow(flow_id)
+                if flow is None:
+                    return self._error_page(request, "expired", 400)
+                pending = asyncio.create_task(self._cancel_flow(flow_id, flow, cookie_key))
+                self._cancelling[flow_id] = pending
+            receipt = await asyncio.shield(pending)
+        response = self._client_redirect(receipt["redirect_uri"], {"error": "access_denied", "state": receipt["state"]})
+        response.set_cookie(self._cookie_name(flow_id), cookie_key, max_age=self.CANCEL_RETRY_SECONDS,
+                            path="/", secure=True, httponly=True, samesite="lax")
         return response
 
     # ------------------------------------------------------------------ the operator's look

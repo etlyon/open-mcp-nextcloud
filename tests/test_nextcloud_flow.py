@@ -22,6 +22,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from starlette.testclient import TestClient
@@ -414,6 +415,63 @@ class NextcloudFlow(unittest.TestCase):
         r = self.client.post(path + "/cancel", data={"csrf": csrf})
         self.assertEqual(r.status_code, 303)
         self.assertEqual(FAKE.deleted, [])
+
+    def test_repeat_cancel_returns_the_same_decline_without_reopening_the_flow(self):
+        path, csrf = self.unknown_assistant_waiting()
+        FAKE.granted = True
+        self.assertEqual(self.client.get(path).status_code, 303)
+        granted = FAKE.granted_password
+        cancel = path + "/cancel"
+        form = {"csrf": csrf}
+
+        first = self.client.post(cancel, data=form)
+        replay = self.client.post(cancel, data=form)
+        self.assertEqual(first.status_code, 303)
+        self.assertEqual(replay.status_code, 303)
+        self.assertEqual(replay.headers["location"], first.headers["location"])
+        self.assertEqual(parse_qs(urlsplit(replay.headers["location"]).query)["error"], ["access_denied"])
+        self.assertEqual(FAKE.deleted, [granted])
+        flow_id = path.rsplit("/", 1)[-1]
+        self.assertIsNone(self.application.store.get_flow(flow_id))
+        self.assertEqual(self.client.get(path).status_code, 400)
+        self.assertEqual(self.client.post(path + "/allow", data=form).status_code, 400)
+        self.assertEqual(self.client.post(cancel, data={"csrf": "different"}).status_code, 400)
+        self.assertEqual(self.client.post(cancel, data=form, headers={"sec-fetch-site": "cross-site"}).status_code, 403)
+        with TestClient(self.application, base_url=PUBLIC, follow_redirects=False) as other:
+            self.assertEqual(other.post(cancel, data=form).status_code, 400)
+
+    def test_overlapping_cancels_wait_for_one_cleanup(self):
+        path, csrf = self.unknown_assistant_waiting()
+        FAKE.granted = True
+        self.assertEqual(self.client.get(path).status_code, 303)
+        granted = FAKE.granted_password
+        original = self.application.auth._drop_granted
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        async def hold_cleanup(*args):
+            calls.append(args[0])
+            entered.set()
+            await asyncio.to_thread(release.wait, 4)
+            await original(*args)
+
+        cancel = path + "/cancel"
+        form = {"csrf": csrf}
+        with patch.object(self.application.auth, "_drop_granted", hold_cleanup):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(self.client.post, cancel, data=form)
+                try:
+                    self.assertTrue(entered.wait(4), "cancellation never entered cleanup")
+                    second = pool.submit(self.client.post, cancel, data=form)
+                    self.assertEqual(self.client.post(path + "/allow", data=form).status_code, 400)
+                finally:
+                    release.set()
+                results = [first.result(5), second.result(5)]
+        self.assertEqual([result.status_code for result in results], [303, 303])
+        self.assertEqual(results[0].headers["location"], results[1].headers["location"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(FAKE.deleted, [granted])
 
     def unknown_assistant_waiting(self):
         """An assistant we do not know (it stops at "Allow?"), waiting for Grant access on HOST."""
