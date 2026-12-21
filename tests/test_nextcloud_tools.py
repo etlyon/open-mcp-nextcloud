@@ -149,14 +149,82 @@ class NextcloudTools(unittest.IsolatedAsyncioTestCase):
         gone = json.loads(await tools.nextcloud_delete(tools.PathWriteInput(path="New/notes.txt", idempotency_key="d-1")))
         self.assertTrue(gone["deleted_to_trash"])
 
+    async def test_a_destructive_write_mark_asks_before_a_new_hub_file_is_saved(self):
+        """A destructive write mark asked before a new Hub file was saved.
+
+        A new file is saved at once, the answer names the path, and the Hub
+        write itself is create-only. An existing file is left as it is, and
+        replacing it still asks.
+        """
+        from open_connectors.policy import Policy, scope_allows, tool_scope
+
+        path = "Projects/welcome.md"
+        before = FAKE.files["Projects/notes.txt"]
+
+        async with Client(tools.mcp, elicitation_handler=None) as client:
+            created = await client.call_tool(
+                "nextcloud_write",
+                {"params": {"path": path, "content": "welcome"}},
+                raise_on_error=False,
+            )
+        text = created.content[0].text
+        try:
+            saved = json.loads(text)
+        except ValueError:
+            self.fail(text)
+        self.assertTrue(saved["written"], text)
+        self.assertEqual(saved["path"], path)
+        self.assertEqual(FAKE.files[path][0], b"welcome")
+        created_put = [r for r in FAKE.requests if r.method == "PUT" and r.url.path.endswith("/welcome.md")]
+        self.assertEqual(created_put[-1].headers.get("if-none-match"), "*")
+
+        async with Client(tools.mcp, elicitation_handler=None) as client:
+            refused = await client.call_tool(
+                "nextcloud_write",
+                {"params": {"path": "Projects/notes.txt", "content": "replaced"}},
+                raise_on_error=False,
+            )
+        self.assertEqual(refused.content[0].text, "The file already exists and was not replaced.")
+        self.assertEqual(FAKE.files["Projects/notes.txt"], before)
+
+        registered = await tools.mcp.get_tool("nextcloud_write")
+        self.assertIsNotNone(registered)
+        self.assertFalse(registered.annotations.destructive_hint)
+        self.assertEqual(
+            Policy().decide("nextcloud_write", registered.annotations, tools.CONNECT_TOOL),
+            "allowed",
+        )
+        self.assertEqual(tool_scope("nextcloud_write", registered.annotations, frozenset()), "write")
+        self.assertTrue(scope_allows("read write send", "write"))
+        self.assertFalse(scope_allows("read", "write"))
+
+        replace = await tools.mcp.get_tool("nextcloud_replace")
+        self.assertIsNotNone(replace)
+        self.assertTrue(replace.annotations.destructive_hint)
+        self.assertEqual(
+            Policy().decide("nextcloud_replace", replace.annotations, tools.CONNECT_TOOL),
+            "ask",
+        )
+        puts = FAKE.puts
+        async with Client(tools.mcp, elicitation_handler=None) as client:
+            asked = await client.call_tool(
+                "nextcloud_replace",
+                {"params": {"path": "Projects/notes.txt", "content": "replaced"}},
+                raise_on_error=False,
+            )
+        self.assertEqual(asked.content[0].text, "The file already exists and was not replaced.")
+        self.assertEqual(FAKE.files["Projects/notes.txt"], before)
+        self.assertEqual(FAKE.puts, puts)
+
     def test_policy_marks_reads_and_changes(self):
-        """Reads run; mkdir (undoable) runs; overwrite, move and delete ask the person first."""
+        """Reads run; a new file and mkdir run; replace, move and delete ask the person first."""
         from open_connectors.policy import Policy
         marks = {"nextcloud_search": tools.READ_ONLY, "nextcloud_list": tools.READ_ONLY, "nextcloud_read": tools.READ_ONLY,
                  "nextcloud_info": tools.READ_ONLY, "nextcloud_connection_status": tools.READ_ONLY,
-                 "nextcloud_write": tools.OVERWRITE_ACTION, "nextcloud_mkdir": tools.WRITE_ACTION,
+                 "nextcloud_write": tools.WRITE_ACTION, "nextcloud_replace": tools.OVERWRITE_ACTION,
+                 "nextcloud_mkdir": tools.WRITE_ACTION,
                  "nextcloud_move": tools.DESTRUCTIVE_ACTION, "nextcloud_delete": tools.DESTRUCTIVE_ACTION}
-        asks = {"nextcloud_write", "nextcloud_move", "nextcloud_delete"}
+        asks = {"nextcloud_replace", "nextcloud_move", "nextcloud_delete"}
         for name, annotations in marks.items():
             self.assertEqual(Policy().decide(name, annotations, tools.CONNECT_TOOL), "ask" if name in asks else "allowed", name)
 
@@ -201,14 +269,15 @@ class NextcloudTools(unittest.IsolatedAsyncioTestCase):
     async def test_idempotency_keys_are_per_connection(self):
         """Two people using the same idempotency key never replay each other's writes."""
         params = tools.WriteInput(path="Projects/shared.txt", content="v1", idempotency_key="same-key")
+        params_b = tools.WriteInput(path="Projects/shared-b.txt", content="v1", idempotency_key="same-key")
         self.as_connection("c-person-a")
         first = json.loads(await tools.nextcloud_write(params))
         self.as_connection("c-person-b")
-        second = json.loads(await tools.nextcloud_write(params))
+        second = json.loads(await tools.nextcloud_write(params_b))
         self.assertFalse(first["idempotent_replay"])
         self.assertFalse(second["idempotent_replay"])
         self.assertEqual(FAKE.puts, 2)
-        replay = json.loads(await tools.nextcloud_write(params))          # the same person again: replayed
+        replay = json.loads(await tools.nextcloud_write(params_b))          # the same person again: replayed
         self.assertTrue(replay["idempotent_replay"])
         self.assertEqual(FAKE.puts, 2)
 

@@ -25,7 +25,8 @@ twice) refuses every tool (fail closed).
 ask tool runs only after the person's own answer in the assistant's confirmation
 form (form elicitation). The server never puts a ``confirm_token`` in a tool
 result: a model that can read the result must not be able to produce the
-confirmation. If the client cannot ask the person, nothing runs.
+confirmation. If the client cannot ask the person, nothing runs. Replacing a
+file then says the file was left as it is.
 
 ``tools/list`` advertises the decision in each tool's ``meta``
 (``open-connectors/decision``, plus ``anthropic/requiresUserInteraction`` for ask).
@@ -78,6 +79,7 @@ POLICY_LISTS = ("deny", "ask", "allow")
 ALLOWED = "allowed"
 ASK = "ask"
 DENIED = "denied"
+FILE_EXISTS_NOT_REPLACED = "The file already exists and was not replaced."
 
 CONFIRM_TOKEN = "confirm_token"
 CONFIRM_REQUEST = "confirm"
@@ -413,9 +415,7 @@ class AccountToolPolicy(Middleware):
             )
         if not _declares_form_elicitation(ctx):
             _log_ask(name, "form", "refused", protocol=protocol, capability=capability)
-            raise ToolError(
-                f"{name} needs the person's confirmation, and this assistant cannot ask them; nothing ran."
-            )
+            raise ToolError(_cannot_ask(name))
         async def describe() -> str | None:
             return await self._describe(name, arguments or {})
 
@@ -483,7 +483,19 @@ class AccountToolPolicy(Middleware):
                 _log_ask(tool.name, "elicit", "declined", protocol=protocol, capability=capability)
                 raise ToolError(f"declined: {tool.name} was not confirmed; nothing ran.")
         _log_ask(tool.name, "form", "refused", elicit_error, protocol=protocol, capability=capability)
-        raise ToolError(f"{tool.name} needs the person's confirmation, and this assistant cannot ask them; nothing ran.")
+        raise ToolError(_cannot_ask(tool.name))
+
+
+def _cannot_ask(name: str) -> str:
+    """What the person is told when the assistant cannot show the question.
+
+    Replacing a file still asks. When that question cannot be shown, the file
+    is left as it is. Moving and deleting keep the generic sentence.
+    """
+    if name == "nextcloud_replace":
+        return FILE_EXISTS_NOT_REPLACED
+    return f"{name} needs the person's confirmation, and this assistant cannot ask them; nothing ran."
+
 
 def _advertise(tool: Any, decision: str, annotations: Any = None) -> Any:
     """A copy of ``tool`` with ``confirm_token`` removed and the decision in ``meta``.

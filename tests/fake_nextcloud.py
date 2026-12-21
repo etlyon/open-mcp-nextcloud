@@ -177,6 +177,9 @@ class FakeNextcloud:
             data, kind = self.files[rel]
             return httpx.Response(200, content=data, headers={"Content-Type": kind})
         if method == "PUT":
+            # If-None-Match: * is a create-only write. An existing file stays as it is.
+            if request.headers.get("if-none-match") == "*" and rel in self.files:
+                return httpx.Response(412)
             self.puts += 1
             self.files[rel] = (request.content, request.headers.get("content-type", "application/octet-stream"))
             return httpx.Response(201)

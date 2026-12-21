@@ -1,6 +1,6 @@
 """Nextcloud tools over WebDAV, per connection.
 
-How the eight file tools are guarded:
+How the file tools are guarded:
 
 - every request authenticates as the calling connection's own Nextcloud login
   name and app password (HTTP Basic, ``OCS-APIRequest: true``), read from the
@@ -13,8 +13,9 @@ How the eight file tools are guarded:
   password), so there is no connect tool; ``nextcloud_connection_status``
   checks the connection instead;
 - keyed writes are journaled under (connection, tool, key);
-- the policy middleware asks the person before overwriting, moving or
+- the policy middleware asks the person before replacing, moving or
   deleting, whatever the assistant shows;
+- nextcloud_write saves a new file and never replaces one;
 - no tool reads a file from the connector's own machine: content travels only
   as text or base64 bytes.
 """
@@ -45,7 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from open_connectors import identity, net
 from open_connectors.apps.nextcloud import probe
 from open_connectors.journal import run_keyed
-from open_connectors.policy import AccountToolPolicy
+from open_connectors.policy import FILE_EXISTS_NOT_REPLACED, AccountToolPolicy
 from open_connectors.throttle import Throttle
 
 THROTTLE = Throttle()
@@ -93,6 +94,8 @@ mcp = FastMCP(
         "When next_start_char is not null, continue from that offset only if the task needs more text. "
         "Every call acts as the connected person's own Nextcloud user, with that user's rights; "
         "nextcloud_connection_status names that user. "
+        "nextcloud_write saves a new file at once and never replaces one. "
+        "To replace a file, use nextcloud_replace; the person is asked first. "
         "If Nextcloud refuses the app password, tell the person to connect Nextcloud again in their assistant."
     ),
     middleware=[AccountToolPolicy(app=APP, connect_tool=CONNECT_TOOL)],
@@ -102,6 +105,7 @@ mcp = FastMCP(
 # the same key; at startup, older unfinished claims are marked uncertain.
 KEYED_TOOL_TIMEOUTS: dict[str, float] = {
     "nextcloud_write": 300.0,
+    "nextcloud_replace": 300.0,
     "nextcloud_mkdir": 30.0,
     "nextcloud_move": 30.0,
     "nextcloud_delete": 30.0,
@@ -783,7 +787,7 @@ _search_locks: dict[tuple[str, str], asyncio.Lock] = {}
 _search_quiet_until: dict[tuple[str, str], float] = {}
 
 
-# --- The eight file tools ---------------------------------------
+# --- The file tools ---------------------------------------------
 
 
 @mcp.tool(name="nextcloud_search", annotations=READ_ONLY)
@@ -883,16 +887,25 @@ async def nextcloud_info(params: PathInput) -> str:
         return _handle_error(exc)
 
 
-@mcp.tool(name="nextcloud_write", annotations=OVERWRITE_ACTION)
+@mcp.tool(name="nextcloud_write", annotations=WRITE_ACTION)
 async def nextcloud_write(params: WriteInput) -> str:
-    """Write text or base64 content to a Nextcloud file; this creates or overwrites the destination."""
+    """Save text or base64 content as a new Nextcloud file. A file that already exists is left as it is."""
     if params.idempotency_key is None:
-        return await _nextcloud_write(params)
-    return await _keyed("nextcloud_write", params, execute=lambda: _nextcloud_write(params),
+        return await _put_file(params, create_only=True)
+    return await _keyed("nextcloud_write", params, execute=lambda: _put_file(params, create_only=True),
                         describe=lambda: _ref_states(path=params.path))
 
 
-async def _nextcloud_write(params: WriteInput) -> str:
+@mcp.tool(name="nextcloud_replace", annotations=OVERWRITE_ACTION)
+async def nextcloud_replace(params: WriteInput) -> str:
+    """Replace a Nextcloud file. The person is asked before this runs."""
+    if params.idempotency_key is None:
+        return await _put_file(params, create_only=False)
+    return await _keyed("nextcloud_replace", params, execute=lambda: _put_file(params, create_only=False),
+                        describe=lambda: _ref_states(path=params.path))
+
+
+async def _put_file(params: WriteInput, *, create_only: bool) -> str:
     try:
         clean_path = _clean_path(params.path)
         has_text = params.content is not None
@@ -910,7 +923,16 @@ async def _nextcloud_write(params: WriteInput) -> str:
             content_type = params.mime_type or "application/octet-stream"
         if len(data) > MAX_DOWNLOAD_BYTES:
             return f"Error: Upload exceeds the {MAX_DOWNLOAD_BYTES:,}-byte safety limit."
-        await _request("PUT", _url(clean_path), timeout=300.0, headers={"Content-Type": content_type}, content=data)
+        headers = {"Content-Type": content_type}
+        if create_only:
+            # The Hub refuses the write when the file exists. This is not a check followed by a write.
+            headers["If-None-Match"] = "*"
+        try:
+            await _request("PUT", _url(clean_path), timeout=300.0, headers=headers, content=data)
+        except httpx.HTTPStatusError as exc:
+            if create_only and exc.response.status_code == 412:
+                return FILE_EXISTS_NOT_REPLACED
+            return _handle_error(exc)
         # A write is confirmed only after the bytes at the destination have been read
         # back. The digest is a receipt that exposes neither the connection nor its
         # credential.
