@@ -156,7 +156,8 @@ class MalformedInput(unittest.IsolatedAsyncioTestCase):
             with self.subTest(error=type(failure).__name__):
                 auth.app.check_address = AsyncMock(side_effect=failure)
                 flow = {"csrf": "csrf", "step": "key", "server_url": "https://server.example",
-                        "server_host": "server.example", "paste": True}
+                        "server_host": "server.example", "paste": True,
+                        "redirect_uri": "https://assistant.example.org/oauth/return"}
                 answer = await auth._check_server(request(), "flow", flow, "server.example")
                 self.assertEqual(answer.status_code, 400)
 
