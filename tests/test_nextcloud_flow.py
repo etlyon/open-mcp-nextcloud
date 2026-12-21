@@ -126,6 +126,34 @@ class NextcloudFlow(unittest.TestCase):
                                          "MCP-Protocol-Version": "2025-11-25"})
 
     # ------------------------------------------------------------------ Grant access (Login Flow v2)
+    def test_global_server_list_applies_only_without_the_callback_opt_in(self):
+        from open_connectors import config
+        callback = "https://assistant.example.org/oauth/return"
+        conf = Path(self.tmp.name) / "assistant-server-policy.toml"
+        conf.write_text(f'public_url = "{PUBLIC}"\nsource_url = "https://code.example.org/connectors"\n'
+                        'allowed_servers = ["listed.example.org"]\n'
+                        f'[[assistant]]\nname = "Example assistant"\nredirect_uris = ["{callback}"]\n'
+                        'allow_unlisted_targets = true\n')
+        original = self.application.auth.s
+        self.addCleanup(setattr, self.application.auth, "s", original)
+        self.application.auth.s = config.load(conf)
+
+        for redirect in (CLAUDE_CB, callback + "-other"):
+            with self.subTest(unmarked_callback=redirect):
+                _, path = self.start(self.register(redirect), redirect=redirect)
+                csrf = csrf_of(self.client.get(path).text)
+                refused = self.client.post(path + "/server", data={"csrf": csrf, "address": HOST})
+                self.assertEqual(refused.status_code, 403)
+
+        client_id = self.register(callback, "Example assistant")
+        verifier, path, csrf = self.to_key_step(client_id, redirect=callback)
+        connected = self.client.post(path + "/key", data={"csrf": csrf, "user": LOGIN_NAME, "key": PASTED})
+        self.assertEqual(connected.status_code, 200, connected.text)
+        access = self.tokens(client_id, connected.text, verifier, callback)["access_token"]
+        self.assertEqual(self.mcp(access, "tools/list").status_code, 200)
+        self.application.auth.s = replace(original, allowed_servers=frozenset({"listed.example.org"}))
+        self.assertEqual(self.mcp(access, "tools/list").status_code, 401)
+
     def test_grant_access_end_to_end(self):
         client_id = self.register()
         verifier, path, _ = self.to_key_step(client_id)

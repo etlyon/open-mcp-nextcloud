@@ -32,6 +32,7 @@ class Assistant:
     redirect_uris: tuple[str, ...] = ()       # exact callback URIs it uses with DCR
     cimd_hosts: tuple[str, ...] = ()          # hosts of its client metadata document URLs
     loopback: bool = False                    # native app on this computer (any port)
+    allow_unlisted_targets: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,8 +51,13 @@ class Settings:
     denied_hosts: frozenset[str] = field(default_factory=frozenset)
     allowed_servers: frozenset[str] = field(default_factory=frozenset)   # empty = any public server
 
-    def server_allowed(self, host: str) -> bool:
-        return not self.allowed_servers or host.lower() in self.allowed_servers
+    def callback_allows_unlisted_targets(self, return_uri: str) -> bool:
+        return any(assistant.allow_unlisted_targets and return_uri in assistant.redirect_uris
+                   for assistant in self.assistants)
+
+    def server_allowed(self, host: str, *, return_uri: str = "") -> bool:
+        return (self.callback_allows_unlisted_targets(return_uri) or not self.allowed_servers
+                or host.lower() in self.allowed_servers)
     max_open_flows: int = 500
     languages: tuple[str, ...] = ("en", "fr", "de")
 
@@ -119,13 +125,19 @@ def load(path: str | os.PathLike[str] | None = None) -> Settings:
     if raw.get("default_assistants", True):
         assistants.extend(DEFAULT_ASSISTANTS)
     for item in raw.get("assistant", []):
+        allow_unlisted_targets = item.get("allow_unlisted_targets", False)
+        if not isinstance(allow_unlisted_targets, bool):
+            raise ValueError("assistant allow_unlisted_targets must be a boolean")
         assistants.append(Assistant(
             name=str(item["name"]),
             redirect_uris=tuple(str(u) for u in item.get("redirect_uris", [])),
             cimd_hosts=tuple(str(h).lower() for h in item.get("cimd_hosts", [])),
             loopback=bool(item.get("loopback", False)),
+            allow_unlisted_targets=allow_unlisted_targets,
         ))
     for a in assistants:
+        if a.allow_unlisted_targets and not a.redirect_uris:
+            raise ValueError(f"assistant {a.name}: allow_unlisted_targets requires exact redirect URIs")
         for uri in a.redirect_uris:
             parts = urlsplit(uri)
             if parts.scheme != "https" or not parts.hostname or parts.fragment:
