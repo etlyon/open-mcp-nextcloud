@@ -107,7 +107,7 @@ ETLYON can set it up for you: write to contact@etlyon.com.
 - The app password is stored encrypted; only your assistant's live sign-in can open it. A copy of the disk or of a backup opens nothing. No chat content is kept.
 - Only public https Nextcloud servers can be connected, never a machine of a private network, and each person reaches only the server they connected.
 - Each release is signed, and an update takes only a release signed with this key: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBlpK+k6DYFEwD2PgGZlohvGNNxM9wvs88nk+Me1ANJN`.
-- Version **0.2.3** adds create-only writes. [SECURITY_REVIEW.md](SECURITY_REVIEW.md) records the review scope. How it protects you, and how to report a problem privately: [SECURITY.md](SECURITY.md).
+- Version **0.2.4** adds an optional account or server policy for an exact assistant callback. [SECURITY_REVIEW.md](SECURITY_REVIEW.md) records the review scope.
 
 ## Licence
 

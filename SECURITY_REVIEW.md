@@ -1,6 +1,8 @@
 # Security review
 
-Version **0.2.3** changes file writes so they can create files without replacing them. The file write tests check that creating a file succeeds, and that replacing a file still requires confirmation.
+Version **0.2.4** lets the operator open the account or server list for an exact assistant callback. Tests exercise the configured callback, a different callback on the same host, and access after removing the opt-in.
+
+Version `v0.2.3` changes file writes so they can create files without replacing them. The file write tests check that creating a file succeeds, and that replacing a file still requires confirmation.
 
 The findings and automated results below cover the earlier `v0.2.2` release.
 
