@@ -546,7 +546,8 @@ class AuthServer:
         err = pages.error_text(error, lang, self.app.NAME, flow.get("error_detail", "")) if error else ""
         common = dict(lang=lang, app=self.app.NAME, flow_id=flow_id, csrf=flow["csrf"], asking=self._asking(flow),
                       source_url=self.s.source_url)
-        form_target = None
+        # Not now can redirect to the checked callback from any sign-in step.
+        form_target = _origin(flow.get("redirect_uri", ""))
         if flow["step"] == "server":
             body = pages.server_page(**common, value=value or "", error=err)
         elif flow["step"] == "key" and flow.get("paste"):
@@ -560,7 +561,6 @@ class AuthServer:
             ident = flow["identity"]
             who = ident.get("label") or ident.get("name") or "?"
             body = pages.allow_page(**common, host=flow["server_host"], who=who)
-            form_target = _origin(flow["redirect_uri"])
         headers = {**SECURITY_HEADERS, "Content-Security-Policy": self._csp(form_target)}
         return HTMLResponse(body, status_code=status, headers=headers)
 
@@ -575,7 +575,8 @@ class AuthServer:
         body = pages.failed_page(lang=lang, app=self.app.NAME, flow_id=flow_id, csrf=flow["csrf"], asking=self._asking(flow),
                                  source_url=self.s.source_url, reason=pages.error_text(code, lang, self.app.NAME, flow.get("error_detail", "")),
                                  retry_url=f"/connect/{flow_id}")
-        return HTMLResponse(body, status_code=status, headers={**SECURITY_HEADERS, "Content-Security-Policy": self._csp()})
+        headers = {**SECURITY_HEADERS, "Content-Security-Policy": self._csp(_origin(flow.get("redirect_uri", "")))}
+        return HTMLResponse(body, status_code=status, headers=headers)
 
     async def page(self, request: Request) -> Response:
         loaded = self._load_flow(request)

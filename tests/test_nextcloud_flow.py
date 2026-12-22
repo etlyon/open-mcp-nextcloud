@@ -346,6 +346,7 @@ class NextcloudFlow(unittest.TestCase):
         failed = self.client.get(path)
         self.assertEqual(failed.status_code, 400)
         self.assertIn('class="fail"', failed.text)
+        self.assert_not_now_form_policy(failed)
         self.assertIn("Nextcloud didn’t connect. Nothing was changed.".replace("’", "&#x27;"), failed.text.replace("’", "&#x27;"))
         self.assertIn("Access was not granted in time. Try again.", failed.text)
         self.assertIn(f'href="{path}"', failed.text)                 # Try again …
@@ -385,6 +386,30 @@ class NextcloudFlow(unittest.TestCase):
         self.assertNotIn("evil.example", r.text)                     # rebuilt from the checked server
         self.assertIn(f"https://{HOST}/index.php/login/v2/flow/{FLOW_TOKEN}", r.text)
 
+    def assert_not_now_form_policy(self, page, callback_origin="https://claude.ai"):
+        directives = page.headers["content-security-policy"].split(";")
+        form_actions = [d.split() for d in directives if d.strip().startswith("form-action ")]
+        self.assertEqual(form_actions, [["form-action", "'self'", callback_origin]])
+
+    def test_first_not_now_form_allows_only_the_selected_callback_origin(self):
+        redirect = "https://assistant.example:8443/callback?kept=1"
+        client = self.register(redirect, "Helper")
+        _, path = self.start(client, redirect=redirect)
+        page = self.client.get(path)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(f'action="{path}/cancel"', page.text)
+        self.assert_not_now_form_policy(page, "https://assistant.example:8443")
+
+        first = self.client.post(path + "/cancel", data={"csrf": csrf_of(page.text)})
+        self.assertEqual(first.status_code, 303)
+        returned = urlsplit(first.headers["location"])
+        self.assertEqual((returned.scheme, returned.netloc, returned.path),
+                         ("https", "assistant.example:8443", "/callback"))
+        self.assertEqual(parse_qs(returned.query)["error"], ["access_denied"])
+        replay = self.client.post(path + "/cancel", data={"csrf": csrf_of(page.text)})
+        self.assertEqual(replay.status_code, 303)
+        self.assertEqual(replay.headers["location"], first.headers["location"])
+
     def test_cancel_after_grant_deletes_the_app_password(self):
         # An assistant we do not know: Grant access, then "Allow?", then Not now.
         client_id = self.register(redirect="https://assistant.example/cb", name="Helper")
@@ -399,7 +424,9 @@ class NextcloudFlow(unittest.TestCase):
         FAKE.granted = True
         moved = self.client.get(path)
         self.assertEqual(moved.status_code, 303)
-        allow = self.client.get(path).text
+        page = self.client.get(path)
+        self.assert_not_now_form_policy(page, "https://assistant.example")
+        allow = page.text
         self.assertIn("Allow “Helper”?", allow)
         self.assertIn("as Alice Example (alice@example.org)", allow)
         granted = sorted(FAKE.passwords - {PASTED})
@@ -411,7 +438,8 @@ class NextcloudFlow(unittest.TestCase):
     def test_cancel_while_waiting_deletes_nothing(self):
         client_id = self.register()
         _, path, csrf = self.to_key_step(client_id)
-        self.client.get(path)
+        waiting = self.client.get(path)
+        self.assert_not_now_form_policy(waiting)
         r = self.client.post(path + "/cancel", data={"csrf": csrf})
         self.assertEqual(r.status_code, 303)
         self.assertEqual(FAKE.deleted, [])
@@ -1041,6 +1069,7 @@ class NextcloudFlow(unittest.TestCase):
         verifier, path, csrf = self.to_key_step(client_id)
         self.client.get(path)
         page = self.client.get(path + "?how=paste")
+        self.assert_not_now_form_policy(page)
         text = visible(page.text)
         self.assertIn("Your picture › Settings › Security › Create new app password", text)
         self.assertIn("User name", text)
