@@ -1,6 +1,8 @@
 # Security review
 
-Version **0.2.6** keeps Not now usable by allowing the selected, validated callback origin alongside the connector on each active sign-in page. The registered callback address is checked before the page is served. A malformed flow without a callback stays same-origin. A repeated cancellation still returns the first decline.
+Version **0.2.7** tells an address that does not exist apart from a failed lookup. A name service that is silent, slow, busy or broken no longer makes the page blame the address: it asks the person to try again. Only the name service's own word, no such name or no address for it, says the address is wrong. A system error during the lookup shows that same page instead of a server error. Tests ask through the real first page with a made-up name service.
+
+Version 0.2.6 keeps Not now usable by allowing the selected, validated callback origin alongside the connector on each active sign-in page. The registered callback address is checked before the page is served. A malformed flow without a callback stays same-origin. A repeated cancellation still returns the first decline.
 
 Version 0.2.5 returns the existing decline for a repeat Not now in the same authenticated browser and form for 60 seconds. The sign-in still ends and its temporary app password is removed once. Tests cover a missing browser binding, invalid form token and overlapping submissions.
 
