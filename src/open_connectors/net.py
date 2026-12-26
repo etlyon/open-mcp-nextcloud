@@ -174,8 +174,16 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
+# The name service's own word that there is no such name, or no address for it. EAI_NODATA is not in every C library.
+_NO_SUCH_NAME = frozenset({socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)})
+
+
 async def resolve_public(host: str) -> list[str]:
-    """Resolve ``host`` and return its addresses, or refuse if any is not public."""
+    """Resolve ``host`` and return its addresses, or refuse if any is not public.
+
+    ``not_found`` says the address is wrong, so only the name service's own word gives it. Silent, slow, busy or broken,
+    it says nothing about the address: ``unreachable``, and trying again helps.
+    """
     loop = asyncio.get_running_loop()
     limiter = _DNS_LIMITERS.get(loop)
     if limiter is None:
@@ -184,7 +192,7 @@ async def resolve_public(host: str) -> list[str]:
     try:
         await asyncio.wait_for(limiter.acquire(), timeout=PROBE_TIMEOUT)
     except asyncio.TimeoutError:
-        raise AddressError("not_found") from None
+        raise AddressError("unreachable") from None
     try:
         lookup = loop.run_in_executor(
             _DNS_EXECUTOR,
@@ -196,8 +204,12 @@ async def resolve_public(host: str) -> list[str]:
     lookup.add_done_callback(lambda _finished: limiter.release())
     try:
         infos = await asyncio.wait_for(asyncio.shield(lookup), timeout=PROBE_TIMEOUT)
-    except (socket.gaierror, asyncio.TimeoutError, UnicodeError):
+    except UnicodeError:
         raise AddressError("not_found") from None
+    except (OSError, asyncio.TimeoutError) as exc:
+        # gaierror is an OSError. Python gives a plain OSError when the system itself failed (EAI_SYSTEM).
+        no_such_name = isinstance(exc, socket.gaierror) and exc.errno in _NO_SUCH_NAME
+        raise AddressError("not_found" if no_such_name else "unreachable") from None
     ips = list(dict.fromkeys(info[4][0] for info in infos))
     if not ips:
         raise AddressError("not_found")
