@@ -72,6 +72,37 @@ class NextcloudTools(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r.headers["authorization"].startswith("Basic ") for r in FAKE.requests))
         self.assertTrue(all(r.headers["ocs-apirequest"] == "true" for r in FAKE.requests))
 
+    async def test_app_takes_its_arguments_with_or_without_the_box(self):
+        """The five recorded calls, with a made-up directory, plus the old form."""
+        async with Client(tools.mcp) as client:
+            for arguments in (
+                {"params": {"path": "Projects"}},
+                {"path": "Projects"},  # Gemma
+                {},                   # Qwen, first call
+                {"path": "Projects"},  # Qwen, second call
+            ):
+                with self.subTest(arguments=arguments):
+                    result = await client.call_tool("nextcloud_list", arguments, raise_on_error=False)
+                    self.assertFalse(result.is_error, result.content)
+                    files = json.loads(result.content[0].text)
+                    self.assertEqual(len(files), 2 if arguments else 1)
+
+            for arguments in (
+                {"directory": "Projects"},       # Qwen, third call
+                {"path": {"path": "Projects"}},  # Qwen, fourth call
+                {"depth": 2},
+                {"params": {"directory": "Projects"}},
+                {"params": {"path": "Projects"}, "depth": 0},
+            ):
+                with self.subTest(arguments=arguments):
+                    before = len(FAKE.requests)
+                    result = await client.call_tool("nextcloud_list", arguments, raise_on_error=False)
+                    self.assertTrue(result.is_error)
+                    self.assertIn("Send ", result.content[0].text)
+                    self.assertIn("path", result.content[0].text)
+                    self.assertNotIn("Projects", result.content[0].text)
+                    self.assertEqual(len(FAKE.requests), before)
+
     async def test_search(self):
         found = json.loads(await tools.nextcloud_search(tools.SearchInput(query="PLAN")))
         self.assertEqual([m["path"] for m in found["matches"]], ["Projects/Alpha/plan.docx"])

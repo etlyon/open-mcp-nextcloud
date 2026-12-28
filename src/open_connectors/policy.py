@@ -59,7 +59,7 @@ from urllib.parse import urlsplit
 
 import mcp_types
 import yaml
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import ToolError, ValidationError
 from fastmcp.server.elicitation import AcceptedElicitation
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.tools import InputRequiredToolResult
@@ -87,6 +87,28 @@ LEGACY_ELICITATION_TIMEOUT_SECONDS = 15.0
 SUMMARY_MAX_CHARS = 2000
 DECISION_META = "open-connectors/decision"
 INTERACTION_META = "anthropic/requiresUserInteraction"
+
+
+def _params_fields(tool: Any) -> dict[str, Any] | None:
+    """Find the declared fields of a tool with one object argument named params."""
+    schema = tool.parameters or {}
+    properties = schema.get("properties") or {}
+    if set(properties) != {"params"}:
+        return None
+    params = properties["params"]
+    ref = params.get("$ref", "")
+    if ref.startswith("#/$defs/"):
+        params = schema.get("$defs", {}).get(ref.removeprefix("#/$defs/"), {})
+    return params.get("properties") if params.get("type") == "object" else None
+
+
+def _params_correction(fields: dict[str, Any]) -> str:
+    names = ", ".join(
+        f"{name} ({field['type']})" if field.get("type") else name
+        for name, field in fields.items()
+    )
+    return f"Send only the declared fields ({names}) directly or inside params to correct this validation error."
+
 
 def _confirmation_arguments(tool: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     """Bind the person's form answer to the action, excluding declared transport retry keys.
@@ -366,10 +388,36 @@ class AccountToolPolicy(Middleware):
         granted = identity.current_connection().scope
         if not scope_allows(granted, tool_scope(name, self._annotations(tool), self.mandatory_ask_tools)):
             raise ToolError(f"Tool '{name}' needs access this connection was not given; nothing ran.")
+        if decision not in (ALLOWED, ASK):
+            raise ToolError(f"Tool '{name}' is not allowed for this account.")
+
+        fields = _params_fields(tool)
+        if fields:
+            correction = _params_correction(fields)
+            arguments = arguments or {}
+            if "params" not in arguments:
+                arguments = {"params": arguments}
+            params = arguments["params"]
+            if (
+                set(arguments) != {"params"}
+                or not isinstance(params, dict)
+                or params.keys() - fields.keys()
+            ):
+                raise ValidationError(correction)
+            # Preview, confirmation and the tool body see the same arguments.
+            context.message.arguments = arguments
+            dispatch = call_next
+
+            async def call_with_correction(call_context):
+                try:
+                    return await dispatch(call_context)
+                except ValidationError:
+                    raise ValidationError(correction) from None
+
+            call_next = call_with_correction
+
         if decision == ALLOWED:
             return await call_next(context)
-        if decision != ASK:
-            raise ToolError(f"Tool '{name}' is not allowed for this account.")
         if _is_preview(name, arguments, self.preview_tools):
             _log_ask(
                 name,
