@@ -63,6 +63,7 @@ from fastmcp.exceptions import ToolError, ValidationError
 from fastmcp.server.elicitation import AcceptedElicitation
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.tools import InputRequiredToolResult
+from pydantic import ValidationError as PydanticValidationError
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from open_connectors import identity, journal
@@ -108,6 +109,30 @@ def _params_correction(fields: dict[str, Any]) -> str:
         for name, field in fields.items()
     )
     return f"Send only the declared fields ({names}) directly or inside params to correct this validation error."
+
+
+def _params_validation_reason(error: ValidationError, fields: dict[str, Any]) -> str:
+    cause = error.__cause__
+    if not isinstance(cause, PydanticValidationError):
+        return "Tool argument validation error."
+
+    # FastMCP's rendered exception includes the input. Use the structured
+    # reason and a declared field, never an arbitrary name from the location.
+    detail = cause.errors(include_input=False, include_url=False)[0]
+    kind = detail["type"]
+    if kind == "extra_forbidden":
+        return _params_correction(fields)
+
+    reason = detail["msg"].removeprefix("Value error, ")
+    if kind == "too_short":
+        reason = f"Include at least {detail['ctx']['min_length']} items."
+    elif kind == "too_long":
+        reason = f"Include at most {detail['ctx']['max_length']} items."
+
+    location = detail["loc"]
+    if len(location) > 1 and location[0] == "params" and location[1] in fields:
+        reason = f"{location[1]}: {reason}"
+    return f"Tool argument validation error: {reason}"
 
 
 def _confirmation_arguments(tool: Any, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -393,7 +418,6 @@ class AccountToolPolicy(Middleware):
 
         fields = _params_fields(tool)
         if fields:
-            correction = _params_correction(fields)
             arguments = arguments or {}
             if "params" not in arguments:
                 arguments = {"params": arguments}
@@ -403,7 +427,7 @@ class AccountToolPolicy(Middleware):
                 or not isinstance(params, dict)
                 or params.keys() - fields.keys()
             ):
-                raise ValidationError(correction)
+                raise ValidationError(_params_correction(fields))
             # Preview, confirmation and the tool body see the same arguments.
             context.message.arguments = arguments
             dispatch = call_next
@@ -411,8 +435,8 @@ class AccountToolPolicy(Middleware):
             async def call_with_correction(call_context):
                 try:
                     return await dispatch(call_context)
-                except ValidationError:
-                    raise ValidationError(correction) from None
+                except ValidationError as error:
+                    raise ValidationError(_params_validation_reason(error, fields)) from None
 
             call_next = call_with_correction
 

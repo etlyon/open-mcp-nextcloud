@@ -87,19 +87,21 @@ class NextcloudTools(unittest.IsolatedAsyncioTestCase):
                     files = json.loads(result.content[0].text)
                     self.assertEqual(len(files), 2 if arguments else 1)
 
-            for arguments in (
-                {"directory": "Projects"},       # Qwen, third call
-                {"path": {"path": "Projects"}},  # Qwen, fourth call
-                {"depth": 2},
-                {"params": {"directory": "Projects"}},
-                {"params": {"path": "Projects"}, "depth": 0},
+            invalid_path = {"path": {"path": "Projects"}}
+            for arguments, reason in (
+                ({"directory": "Projects"}, "Send only the declared fields"),  # Qwen, third call
+                (invalid_path, "path: Input should be a valid string"),        # Qwen, fourth call
+                ({"params": invalid_path}, "path: Input should be a valid string"),
+                ({"depth": 2}, "depth: Input should be 0 or 1"),
+                ({"params": {"depth": 2}}, "depth: Input should be 0 or 1"),
+                ({"params": {"directory": "Projects"}}, "Send only the declared fields"),
+                ({"params": {"path": "Projects"}, "depth": 0}, "Send only the declared fields"),
             ):
                 with self.subTest(arguments=arguments):
                     before = len(FAKE.requests)
                     result = await client.call_tool("nextcloud_list", arguments, raise_on_error=False)
                     self.assertTrue(result.is_error)
-                    self.assertIn("Send ", result.content[0].text)
-                    self.assertIn("path", result.content[0].text)
+                    self.assertIn(reason, result.content[0].text)
                     self.assertNotIn("Projects", result.content[0].text)
                     self.assertEqual(len(FAKE.requests), before)
 
